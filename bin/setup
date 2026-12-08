@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# One-shot setup (or repair) of claude-skills on this machine: macOS or Linux.
+#
+#   ~/.claude-skills/bin/setup      # after the bootstrap clone in the README; safe to rerun
+#
+# It:
+#   1. checks Git and Python, and reports reviewer CLI sign-in status
+#   2. clones sn8kesec/agentic-workflow to ~/.claude-skills (SSH, then HTTPS)
+#   3. runs bin/install --apply (xreview, rule, Codex skill links, session-start hooks)
+#   4. verifies everything
+#   5. only then moves an older ~/claude-skills install aside (renamed, never deleted),
+#      and prints the one manual step left (trust the Codex hook)
+#
+# Safe to rerun. It never deletes anything and never edits a file bin/install doesn't own.
+set -u
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG GIT_CEILING_DIRECTORIES "${!GIT_CONFIG_@}"
+
+REPO_SSH="${CLAUDE_SKILLS_REPO:-git@github.com:sn8kesec/agentic-workflow.git}"   # overridable for tests
+REPO_HTTPS="${CLAUDE_SKILLS_REPO_HTTPS:-https://github.com/sn8kesec/agentic-workflow.git}"
+DEST="$HOME/.claude-skills"
+OLD="$HOME/claude-skills"
+claude_cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+case "$claude_cfg" in "~/"*) claude_cfg="$HOME/${claude_cfg#??}" ;; esac
+problems=0
+
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; problems=$((problems + 1)); }
+step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+step "1. Tools"
+for t in git python3; do
+  if command -v "$t" >/dev/null 2>&1; then ok "$t: $(command -v "$t")"; else bad "$t is missing; install it and rerun"; fi
+done
+[ "$problems" -eq 0 ] || exit 1
+pyver=$(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+ok "python3 $pyver"
+if command -v claude >/dev/null 2>&1; then
+  if claude auth status 2>/dev/null | grep -q '"authMethod": *"claude.ai"'; then ok "claude: signed in with claude.ai"
+  else warn "claude: not signed in with claude.ai (run: claude auth login). Codex can't use Opus as reviewer until then."; fi
+else warn "claude CLI not found: xreview from Codex needs it"; fi
+if command -v codex >/dev/null 2>&1; then
+  if codex login status 2>&1 | grep -q ChatGPT; then ok "codex: signed in with ChatGPT"
+  else warn "codex: not signed in (run: codex login). Claude can't use Sol as reviewer until then."; fi
+else warn "codex CLI not found: Claude can't use the Codex subscription as a reviewer"; fi
+if command -v agy >/dev/null 2>&1; then
+  ok "agy: $(command -v agy)"
+fi
+if command -v grok >/dev/null 2>&1; then
+  if grok models 2>&1 | grep -q "logged in with grok.com"; then ok "grok: signed in with grok.com"
+  else warn "grok: not signed in with grok.com (run: grok login)"; fi
+fi
+
+trusted_origin() {  # exactly the repo (or the test override); never just a substring
+  case "$1" in
+    "$REPO_SSH"|"$REPO_HTTPS"|git@github.com:sn8kesec/agentic-workflow.git|git@github.com:sn8kesec/agentic-workflow|\
+    https://github.com/sn8kesec/agentic-workflow.git|https://github.com/sn8kesec/agentic-workflow|\
+    ssh://git@github.com/sn8kesec/agentic-workflow.git|ssh://git@github.com/sn8kesec/agentic-workflow) return 0 ;;
+  esac
+  return 1
+}
+
+step "2. Install clone ($DEST)"
+if [ -d "$DEST/.git" ]; then
+  origin=$(git -C "$DEST" remote get-url origin 2>/dev/null || true)
+  if trusted_origin "$origin"; then ok "already cloned ($origin)"
+  else bad "$DEST exists but its origin isn't sn8kesec/agentic-workflow (${origin:-none}); move it away and rerun"; exit 1; fi
+elif [ -e "$DEST" ]; then
+  bad "$DEST exists but isn't a git clone; move it away and rerun"; exit 1
+else
+  if GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10" git clone -q "$REPO_SSH" "$DEST" 2>/dev/null; then
+    ok "cloned over SSH"
+  elif GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c core.askPass= clone -q "$REPO_HTTPS" "$DEST"; then
+    ok "cloned over HTTPS"
+  elif command -v gh >/dev/null 2>&1 && GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c core.askPass= -c 'credential.helper=!gh auth git-credential' clone -q "$REPO_HTTPS" "$DEST"; then
+    git -C "$DEST" remote set-url origin "$REPO_SSH"
+    ok "cloned over HTTPS with gh (origin set to SSH)"
+  else
+    bad "couldn't clone over SSH or HTTPS"; exit 1
+  fi
+fi
+branch=$(git -C "$DEST" branch --show-current) || { bad "can't read $DEST's branch"; exit 1; }
+dirty=$(git -C "$DEST" status --porcelain) || { bad "can't read $DEST's status"; exit 1; }
+if [ "$branch" != "main" ] || [ -n "$dirty" ]; then
+  bad "$DEST must be a clean main (it's on '${branch:-?}'${dirty:+, with local changes}); fix that and rerun"; exit 1
+fi
+out=$(CLAUDE_SKILLS_REFRESH_SECONDS=12 python3 -I "$DEST/bin/refresh" --update-only)
+if [ "$?" -eq 2 ]; then
+  # The existing clone may predate --update-only.
+  out=$(CLAUDE_SKILLS_REFRESH_SECONDS=12 python3 -I "$DEST/bin/refresh")
+fi
+[ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/  /'
+case "$out" in
+  *"claude-skills refresh: skipped:"*|*"claude-skills refresh: skipped the update"*) warn "couldn't update from GitHub; continuing with $(git -C "$DEST" log -1 --format='%h %s')" ;;
+  *) ok "using $(git -C "$DEST" log -1 --format='%h %s')" ;;
+esac
+
+step "3. Install"
+dest_real=$(cd "$DEST" && pwd -P)   # bin/install links and hooks use the resolved path
+python3 -I "$DEST/bin/install" --apply | sed 's/^/  /'
+rc=${PIPESTATUS[0]}
+case "$rc" in
+  0) ok "installed" ;;
+  3) bad "installed, but something was skipped (reason above)" ;;
+  *) bad "install failed (exit $rc)" ;;
+esac
+
+step "4. Check"
+link="$HOME/.local/bin/xreview"
+if [ "$(readlink "$link" 2>/dev/null)" = "$dest_real/bin/xreview" ]; then ok "xreview -> $dest_real/bin/xreview"; else bad "xreview link is wrong: $(readlink "$link" 2>/dev/null || echo missing)"; fi
+n=0; for d in "$dest_real"/plugins/my-skills/skills/*/; do
+  name=$(basename "$d")
+  if [ "$(readlink "$HOME/.agents/skills/$name" 2>/dev/null)" = "$dest_real/plugins/my-skills/skills/$name" ]; then n=$((n + 1)); else bad "Codex skill link missing: $name"; fi
+done
+ok "Codex skill links: $n"
+grep -qF "$dest_real/bin/refresh" "$claude_cfg/settings.json" 2>/dev/null && ok "Claude session-start refresh hook" || bad "Claude refresh hook missing from $claude_cfg/settings.json"
+codex_dir=$(python3 -I -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser())' "${CODEX_HOME:-$HOME/.codex}")
+case "$codex_dir" in
+  /*) ;;
+  *) bad "CODEX_HOME must be absolute"; exit 1 ;;
+esac
+codex_cfg="$codex_dir/config.toml"
+if grep -qF "$dest_real/bin/refresh" "$codex_cfg" 2>/dev/null; then ok "Codex session-start refresh hook"
+elif command -v codex >/dev/null 2>&1; then bad "Codex refresh hook not added (see the skipped line above)"
+else warn "Codex refresh hook not added (Codex isn't installed here)"; fi
+grep -q "cross-review:start" "$claude_cfg/CLAUDE.md" 2>/dev/null && ok "cross-review rule in $claude_cfg/CLAUDE.md" || bad "rule missing from $claude_cfg/CLAUDE.md"
+grep -q "agents-md:start" "$claude_cfg/CLAUDE.md" 2>/dev/null && ok "AGENTS.md rule in $claude_cfg/CLAUDE.md" || bad "AGENTS.md rule missing from $claude_cfg/CLAUDE.md"
+grep -q "cross-review:start" "$codex_dir/AGENTS.md" 2>/dev/null && ok "cross-review rule in Codex AGENTS.md" || bad "rule missing from Codex AGENTS.md"
+grep -q "agents-md:start" "$codex_dir/AGENTS.md" 2>/dev/null && ok "AGENTS.md rule in Codex AGENTS.md" || bad "AGENTS.md rule missing from Codex AGENTS.md"
+if [ -f "$HOME/.gemini/config/plugins/claude-skills/plugin.json" ]; then
+  ok "Antigravity plugin in ~/.gemini/config/plugins/claude-skills"
+fi
+
+step "5. Older install"
+if [ "$problems" -gt 0 ]; then
+  warn "not touching ~/claude-skills until the problems above are fixed"
+else
+old_real=$(cd "$OLD" 2>/dev/null && pwd -P || true)
+if [ -d "$OLD/.git" ] && [ -n "$old_real" ] && [ "$old_real" != "$dest_real" ] && [ ! -L "$OLD" ]; then
+  st=$(git -C "$OLD" status --porcelain 2>&1); st_rc=$?
+  old_origin=$(git -C "$OLD" remote get-url origin 2>/dev/null || true)
+  ahead=$(git -C "$OLD" log HEAD --branches --tags --not --remotes=origin --oneline 2>&1); ahead_rc=$?
+  stashes=$(git -C "$OLD" stash list 2>&1); stash_rc=$?
+  worktrees=$(git -C "$OLD" worktree list --porcelain 2>&1); worktree_rc=$?
+  if ! trusted_origin "$old_origin"; then
+    warn "$OLD has no recognized claude-skills origin: left alone"
+  elif [ "$st_rc" -ne 0 ] || [ "$ahead_rc" -ne 0 ] || [ "$stash_rc" -ne 0 ] || [ "$worktree_rc" -ne 0 ]; then
+    warn "couldn't check $OLD with git: left alone"
+  elif [ -n "$st" ] || [ -n "$ahead" ] || [ -n "$stashes" ] || [ "$(grep -c '^worktree ' <<< "$worktrees")" -ne 1 ]; then
+    warn "$OLD has local changes, unpushed commits, stashes or linked worktrees: left alone"
+  else
+    aside=$(mktemp -d "$OLD.retired-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+    if [ -n "$aside" ] && mv "$OLD" "$aside"; then
+      ok "moved the old install aside to $aside/claude-skills"
+    else
+      bad "couldn't move $OLD aside"
+    fi
+  fi
+elif [ -n "$old_real" ] && [ "$old_real" = "$dest_real" ]; then
+  ok "~/claude-skills is the install clone itself (a link to it): left alone"
+else
+  ok "no older ~/claude-skills install"
+fi
+fi
+
+step "Left for you"
+echo "  1. Open a NEW terminal, so ~/.local/bin is on PATH."
+echo "  2. In Codex, run /hooks once and trust the claude-skills refresh hook."
+echo '  3. For Claude skills, follow the README account setup and install the my-skills plugin.'
+if [ "$problems" -gt 0 ]; then printf '\n\033[31m%d problem(s) above.\033[0m\n' "$problems"; exit 1; fi
+printf '\n\033[32mDone.\033[0m\n'

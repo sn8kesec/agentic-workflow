@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Keep the install clone (~/.claude-skills) on the latest main, then reinstall.
+
+Runs from the Claude and Codex session-start hooks that bin/install adds. It
+must never slow down or break a session, so it:
+
+- has one total time budget (CLAUDE_SKILLS_REFRESH_SECONDS, default 8, kept within
+  1-12 so it ends before the 15s hook timeout) for
+  everything it runs, and kills each command's whole process group, so nothing
+  it started outlives it or its lock
+- always exits 0, reports skipped updates and incomplete installs
+- holds a lock, so two sessions starting together don't race
+- fetches over HTTPS with only your gh sign-in as the credential helper, then
+  over SSH with prompts off (a key that needs a touch would otherwise stall every
+  session start)
+- only touches the install clone at ~/.claude-skills, and only fast-forwards a
+  clean main; any check that can't be completed counts as "don't touch"
+- appends one line per run to ~/.local/state/claude-skills/refresh.log; a log that
+  can't be written never changes the outcome
+
+  bin/refresh --status   report whether this machine is behind, changing nothing (exit 1 if it is)
+"""
+import fcntl, os, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+GIT_CONTEXT = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CEILING_DIRECTORIES",
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOK_TIMEOUT = 15  # what bin/install gives the hook; the budget must stay well under it
+BUDGET, DEADLINE = 8.0, None
+LOG_MAX_LINES, LOG_KEEP_BYTES, LOG_TRIM_BYTES = 5000, 500_000, 1_000_000  # about a week of two-minute runs
+MESSAGES, OUTCOME = [], {"result": "unchanged"}
+
+
+def set_budget():
+    """CLAUDE_SKILLS_REFRESH_SECONDS, clamped to 1..12 so cleanup always runs before the hook timeout."""
+    global BUDGET, DEADLINE
+    try:
+        b = float(os.environ.get("CLAUDE_SKILLS_REFRESH_SECONDS", "8"))
+        BUDGET = b if 1 <= b <= HOOK_TIMEOUT - 3 else 8.0
+    except ValueError:
+        BUDGET = 8.0
+    DEADLINE = time.monotonic() + BUDGET
+ENV = {key: value for key, value in os.environ.items()
+       if key not in GIT_CONTEXT and not key.startswith("GIT_CONFIG_")}
+ENV.update(GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="false", SSH_ASKPASS="false",
+           SSH_ASKPASS_REQUIRE="never", GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=4")
+
+
+class OutOfTime(Exception):
+    pass
+
+
+class Terminated(Exception):
+    """SIGTERM (launchd stopping the job, or a hook's own timeout): raised so run() kills what it started."""
+
+
+STARTING = {"now": False, "stop": False}  # "stop" stays set: Terminated ends the run
+
+
+def on_sigterm(signum, frame):
+    # Raised while Popen runs, Terminated would lose the child's handle and leave the child running. run() raises it after.
+    if STARTING["now"]:
+        STARTING["stop"] = True
+        return
+    raise Terminated()
+
+
+def say(msg):
+    MESSAGES.append(msg)
+    print(f"claude-skills refresh: {msg}")
+
+
+def log_path():
+    return Path.home() / ".local/state/claude-skills/refresh.log"
+
+
+def timer_errors():
+    """Where launchd sends the timer's stderr: a Python that can't start, or an uncaught traceback."""
+    return Path.home() / "Library/Logs/claude-skills-refresh-timer.err"
+
+
+def trigger():
+    """What started this run: the launchd timer sets its own name, Claude's hooks set CLAUDE_PROJECT_DIR."""
+    return os.environ.get("CLAUDE_SKILLS_REFRESH_TRIGGER") or ("claude-hook" if os.environ.get("CLAUDE_PROJECT_DIR") else "other")
+
+
+def trim(text):
+    """The newest lines: at most LOG_MAX_LINES and LOG_KEEP_BYTES, so a trim always leaves room to grow."""
+    kept, size = [], 0
+    for line in reversed(text.splitlines(keepends=True)[-LOG_MAX_LINES:]):
+        size += len(line.encode())
+        if size > LOG_KEEP_BYTES:
+            break
+        kept.append(line)
+    return "".join(reversed(kept))
+
+
+def log_run(started):
+    """Append this run's line to the log. Never raises: a full disk or a read-only home must not affect the run."""
+    try:
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fields = [time.strftime("%Y-%m-%dT%H:%M:%S%z"), f"trigger={trigger()}", f"result={OUTCOME['result']}"]
+        if OUTCOME.get("before"):
+            fields.append(f"clone={OUTCOME['before'][:7]}->{(OUTCOME.get('after') or OUTCOME['before'])[:7]}")
+        if OUTCOME.get("installed"):
+            fields.append(f"installed={OUTCOME['installed']}")
+        fields.append(f"took={time.monotonic() - started:.1f}s")
+        fields += [m.replace("\n", " ") for m in MESSAGES]
+        # Runs can overlap (a busy run logs too), and a trim replaces the file: hold a lock over both.
+        with open(path.with_name("refresh.log.lock"), "w") as lock:
+            for attempt in range(20):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                return  # a stuck holder: skip this line
+            with open(path, "a") as f:
+                f.write("  ".join(fields) + "\n")
+            if path.stat().st_size > LOG_TRIM_BYTES:
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                tmp.write_text(trim(path.read_text(errors="replace")))
+                os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def run(cmd, **kw):
+    """Run cmd in its own process group within the remaining budget; kill the whole group if it overruns."""
+    left = DEADLINE - time.monotonic()
+    if left <= 0:
+        raise OutOfTime()
+    STARTING["now"] = True
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV,
+                             start_new_session=True, **kw)
+    except BaseException:
+        STARTING["now"] = False
+        if STARTING["stop"]:
+            raise Terminated()
+        raise
+    try:
+        STARTING["now"] = False  # inside the try: from here on a signal raises Terminated with p to clean up
+        if STARTING["stop"]:
+            raise Terminated()
+        out, err = p.communicate(timeout=left)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise OutOfTime()
+    except Terminated:
+        # Ask first: killing `git merge` outright can leave .git/index.lock, and later merges would then fail.
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=0.5)
+        except (subprocess.TimeoutExpired, ProcessLookupError, PermissionError):
+            pass
+        raise
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)  # reap anything it left behind
+        except (ProcessLookupError, PermissionError):
+            pass
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def git(*args):
+    return run(["git", "-C", str(ROOT), *args])
+
+
+def https_url(url):
+    if url.startswith("git@github.com:"):
+        return "https://github.com/" + url.split(":", 1)[1]
+    if url.startswith("ssh://git@github.com/"):
+        return "https://github.com/" + url.split("github.com/", 1)[1]
+    return url
+
+
+def remote_tries(origin, https_args, origin_args):
+    """The git commands to try, HTTPS with the gh sign-in first and then SSH (prompts off) or a local path."""
+    tries = []
+    url = https_url(origin)
+    if url.startswith("https://"):
+        helper = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"] \
+            if shutil.which("gh") \
+            else ["-c", "credential.helper="]
+        tries.append([*helper, "-c", "core.askPass=", *https_args(url)])
+    if url != origin or not url.startswith("https://"):
+        tries.append(origin_args)
+    return tries
+
+
+def run_tries(tries, fallback):
+    """Run the tries in order. Returns (completed process, None) for the first success, else (None, error)."""
+    last = fallback
+    for t in tries:
+        r = git(*t)
+        if r.returncode == 0:
+            return r, None
+        last = (r.stderr.strip().splitlines() or [last])[-1]
+    return None, last
+
+
+def fetch():
+    """Fetch origin's main into origin/main. Returns an error string or None."""
+    origin = git("remote", "get-url", "origin").stdout.strip()
+    if not origin:
+        return "no origin remote"
+    refspec = "+refs/heads/main:refs/remotes/origin/main"
+    return run_tries(remote_tries(origin, lambda url: ["fetch", "-q", url, refspec],
+                                  ["fetch", "-q", "origin", refspec]), "fetch failed")[1]
+
+
+def refresh(update_only=False):
+    if ROOT.resolve() != (Path.home() / ".claude-skills").resolve():
+        OUTCOME["result"] = "skipped"
+        say(f"skipped: {ROOT} isn't the install clone ~/.claude-skills")
+        return
+    lock = open(ROOT / ".git" / "claude-skills-refresh.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        OUTCOME["result"] = "busy"  # another session is refreshing right now
+        return
+    OUTCOME["result"] = "skipped"
+    branch, status = git("branch", "--show-current"), git("status", "--porcelain")
+    if branch.returncode or branch.stdout.strip() != "main":
+        say("skipped: the install clone isn't on main")
+        return
+    if status.returncode or status.stdout.strip():
+        say("skipped: the install clone has local changes (or its status can't be read)")
+        return
+    before = git("rev-parse", "HEAD").stdout.strip()
+    OUTCOME["before"] = before
+    err = fetch()
+    if err:
+        say(f"skipped the update (offline?): {err}")
+    elif git("merge-base", "--is-ancestor", "HEAD", "origin/main").returncode != 0:
+        say("skipped: main has commits that aren't on origin/main")
+        return
+    else:
+        r = git("merge", "-q", "--ff-only", "origin/main")
+        if r.returncode != 0:
+            say(f"skipped: couldn't fast-forward ({(r.stderr.strip().splitlines() or ['?'])[-1]})")
+            return
+    after = git("rev-parse", "HEAD").stdout.strip()
+    OUTCOME["after"] = after
+    if update_only:
+        OUTCOME["result"] = "fetch-failed" if err else "updated" if after != before else "unchanged"
+        if after != before:
+            say(f"updated to {after[:7]}")
+        return
+    try:
+        result = run([sys.executable, "-I", str(ROOT / "bin/install"), "--apply"])
+    except OutOfTime:
+        reasons = [f"installer ran out of the {BUDGET:g}s refresh budget"]
+    else:
+        reasons = []
+        OUTCOME["installed"] = sum(l.startswith("applied: ") for l in result.stdout.splitlines())
+        if result.returncode:
+            reasons = [line for line in result.stdout.splitlines() if line.startswith(("refusing:", "skipped:"))]
+            if not reasons:
+                reasons = result.stderr.strip().splitlines()[-1:] or [f"installer exited {result.returncode}"]
+    for reason in reasons:
+        say(f"install incomplete: {reason}")
+    if after != before:
+        suffix = " (install incomplete)" if reasons else ""
+        say(f"updated to {after[:7]}{suffix}")
+    OUTCOME["result"] = ("install-incomplete" if reasons else "fetch-failed" if err
+                         else "updated" if after != before else "repaired" if OUTCOME.get("installed") else "unchanged")
+
+
+def remote_main():
+    """(the commit origin has for main, None), or (None, error). Reads only; never writes a ref."""
+    origin = git("remote", "get-url", "origin").stdout.strip()
+    if not origin:
+        return None, "no origin remote"
+    r, err = run_tries(remote_tries(origin, lambda url: ["ls-remote", url, "refs/heads/main"],
+                                    ["ls-remote", "origin", "refs/heads/main"]), "ls-remote failed")
+    if err:
+        return None, err
+    return (r.stdout.split()[0], None) if r.stdout.strip() else (None, "origin has no main")
+
+
+def ancestor(a, b):
+    return git("merge-base", "--is-ancestor", a, b).returncode == 0
+
+
+def compare(head, remote):
+    """How head relates to GitHub's main at remote, in words. "behind" only when the commit is here to check."""
+    if remote == head:
+        return "current"
+    if git("cat-file", "-e", remote + "^{commit}").returncode != 0:
+        return "different from"  # GitHub's commit hasn't been fetched, so ancestry is unknown
+    if ancestor(head, remote):
+        return "behind"
+    return "ahead of" if ancestor(remote, head) else "diverged from"
+
+
+def status():
+    """Print what is installed and how it compares with GitHub's main. Returns 0 when current, 1 otherwise."""
+    if ROOT.resolve() != (Path.home() / ".claude-skills").resolve():
+        print(f"refusing: {ROOT} isn't the install clone ~/.claude-skills")
+        return 1
+    # Git fetches what a partial clone lacks, and only newer Git can be told not to. bin/setup never makes one, so stop.
+    if git("config", "--get-regexp", r"^(remote\..*\.(promisor|partialclonefilter)|extensions\.partialclone)$").returncode == 0:
+        print("refusing: the install clone is a partial clone, and checking it could fetch objects into it")
+        return 1
+    ENV["GIT_OPTIONAL_LOCKS"] = "0"  # or `git status` would refresh and write the index
+    # The local facts come first: a hung network must not hide them.
+    head = git("rev-parse", "HEAD").stdout.strip()
+    print(f"install clone: {head[:7]}", flush=True)
+    # The installer's dry run compares every installed file with what it would write, so a half-finished install shows here.
+    result = run([sys.executable, "-I", str(ROOT / "bin/install")])
+    lines = result.stdout.splitlines()
+    would = [l for l in lines if l.startswith("would ")]
+    blocked = [l for l in lines if l.startswith("refusing:")]
+    skips = [l for l in lines if l.startswith("skipped:")]
+    if result.returncode not in (0, 3):
+        installed = f"unknown (installer exited {result.returncode})"
+    elif blocked:
+        installed = "can't be updated from this clone"
+    elif would:
+        installed = "differ from this clone"
+    elif skips:
+        installed = f"match this clone, except {len(skips)} item(s) the installer skipped"
+    else:
+        installed = "match this clone"
+    print(f"installed files: {installed}", flush=True)
+    for line in (blocked + would)[:8]:
+        print(f"  {line}")
+    for line in skips[:8]:
+        print(f"  {line}")
+    try:
+        last = log_path().read_text(errors="replace").splitlines()[-1]
+    except (OSError, IndexError):
+        last = "none recorded yet"
+    print(f"last refresh: {last}", flush=True)
+    if (Path.home() / "Library/LaunchAgents/com.sn8kesec.claude-skills-refresh.plist").exists():
+        try:
+            errors = timer_errors().stat()
+            if errors.st_size:
+                when = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(errors.st_mtime))
+                print(f"timer errors: {timer_errors()}, last written {when}")
+        except OSError:
+            pass
+    remote, err = remote_main()
+    if err:
+        relation = f"unknown (couldn't read it: {err})"
+    else:
+        relation = compare(head, remote)
+        relation = relation if relation == "current" else f"{relation} {remote[:7]}"
+    print(f"GitHub main: clone is {relation}", flush=True)
+    return 0 if relation == "current" and installed == "match this clone" else 1
+
+
+if __name__ == "__main__":
+    started = time.monotonic()
+    set_budget()
+    if sys.argv[1:] not in ([], ["--status"], ["--update-only"]):
+        print("usage: bin/refresh [--status | --update-only]")
+        sys.exit(2)
+    signal.signal(signal.SIGTERM, on_sigterm)
+    if sys.argv[1:] == ["--status"]:
+        try:
+            sys.exit(status())
+        except OutOfTime:
+            print(f"unknown: ran out of its {BUDGET:g}s budget")
+            sys.exit(1)
+        except Terminated:
+            sys.exit(1)
+    try:
+        refresh(update_only=sys.argv[1:] == ["--update-only"])
+    except OutOfTime:
+        OUTCOME["result"] = "timeout"
+        say(f"skipped: ran out of its {BUDGET:g}s budget")
+    except Terminated:
+        OUTCOME["result"] = "terminated"
+        say("skipped: stopped before it finished")
+    except Exception as e:  # never break a session start
+        OUTCOME["result"] = "error"
+        say(f"skipped: {e}")
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the log line is short; don't let a signal drop it or leave a temp file
+    log_run(started)
+    sys.exit(0)

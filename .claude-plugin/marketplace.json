@@ -1,0 +1,14 @@
+{
+  "name": "agentic-workflow",
+  "description": "Skills and workflow tools for coding agents.",
+  "owner": {
+    "name": "sn8kesec"
+  },
+  "plugins": [
+    {
+      "name": "my-skills",
+      "source": "./plugins/my-skills",
+      "description": "Shared skills for Agentic Workflow."
+    }
+  ]
+}

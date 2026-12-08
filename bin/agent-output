@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Prepare a local artifact path or check that Git has no outputs staged."""
+
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+
+OUTPUT = ".agent-output"
+PATTERN = b"/.agent-output/"
+GIT_CONTEXT = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_CEILING_DIRECTORIES", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+STRIPPED_ENV = (
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+)
+
+
+def git(directory, *args, allowed=(0,)):
+    env = {key: value for key, value in os.environ.items() if key not in STRIPPED_ENV}
+    env["LC_ALL"] = "C"
+    result = subprocess.run(
+        ["git", "-C", str(directory), *args],
+        env=env, capture_output=True,
+    )
+    if result.returncode not in allowed:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or "Git could not verify the output path")
+    return result
+
+
+def project_root(directory):
+    if not directory.is_dir():
+        raise ValueError("the project location must be an existing directory")
+    if any(name in os.environ for name in GIT_CONTEXT):
+        raise ValueError("Git environment overrides the project, worktree, or index. Clear the overrides and retry")
+    result = git(directory, "rev-parse", "--show-toplevel", allowed=(0, 128))
+    if result.returncode == 0:
+        return Path(os.fsdecode(result.stdout).removesuffix("\n")).resolve(), True
+    markers = any(os.path.lexists(parent / ".git") for parent in (directory, *directory.parents))
+    if result.stderr.startswith(b"fatal: not a git repository ") and not markers:
+        return directory, False
+    raise ValueError(result.stderr.decode(errors="replace").strip() or "could not identify the Git worktree")
+
+
+def assert_outputs_untracked(root):
+    # On case-insensitive filesystems, a differently cased index path can name the same file.
+    location = f":(top,icase,literal){OUTPUT}"
+    indexed = git(root, "ls-files", "-z", "--", location).stdout
+    staged = git(root, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--name-only", "-z", "--", location).stdout
+    if indexed or staged:
+        raise ValueError(f"{OUTPUT}/ has tracked or staged paths. Resolve them before writing output or committing")
+
+
+def is_ignored(root, path):
+    return git(root, "check-ignore", "-q", "--", path, allowed=(0, 1)).returncode == 0
+
+
+def ensure_ignored(root, path):
+    directory = OUTPUT + "/"
+    if not is_ignored(root, directory):
+        raw = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").stdout
+        exclude = Path(os.fsdecode(raw).removesuffix("\n"))
+        if not exclude.is_absolute() or exclude.parent.is_symlink():
+            raise ValueError("Git did not resolve a regular repository-local exclude path")
+        exclude.parent.mkdir(exist_ok=True)
+        fd = os.open(exclude, os.O_APPEND | os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+        with os.fdopen(fd, "a+b") as target:
+            if not stat.S_ISREG(os.fstat(target.fileno()).st_mode):
+                raise ValueError("Git's local exclude is not a regular file")
+            fcntl.flock(target, fcntl.LOCK_EX)
+            target.seek(0)
+            contents = target.read()
+            if PATTERN not in contents.splitlines():
+                if contents and not contents.endswith(b"\n"):
+                    target.write(b"\n")
+                target.write(PATTERN + b"\n")
+                target.flush()
+    if not is_ignored(root, directory) or not is_ignored(root, path.as_posix()):
+        raise ValueError(f"Git does not ignore {directory} or the requested path. Check .gitignore and Git's info/exclude")
+
+
+def output_path(root, relative_file):
+    relative = Path(relative_file)
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise ValueError("specify a file path relative to the output directory")
+    target = root
+    for part in (OUTPUT, *relative.parts[:-1]):
+        target /= part
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            raise ValueError(f"output directory component is not a real directory: {target}")
+    target /= relative.name
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        return target
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"output path is not a regular file with a single link: {target}")
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    prepare = commands.add_parser("prepare")
+    prepare.add_argument("project", type=Path)
+    prepare.add_argument("file", help="path relative to .agent-output/")
+    check = commands.add_parser("check-staged")
+    check.add_argument("project", type=Path)
+    args = parser.parse_args()
+    try:
+        root, is_repo = project_root(args.project.resolve())
+        if is_repo:
+            assert_outputs_untracked(root)
+        if args.command == "prepare":
+            target = output_path(root, args.file)
+            if is_repo:
+                ensure_ignored(root, target.relative_to(root))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            print(target)
+    except (OSError, ValueError) as error:
+        print(f"agent-output: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

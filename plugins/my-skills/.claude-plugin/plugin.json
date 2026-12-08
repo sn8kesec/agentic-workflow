@@ -1,0 +1,9 @@
+{
+  "name": "my-skills",
+  "version": "0.1.0",
+  "description": "Shared skills for Agentic Workflow.",
+  "author": {
+    "name": "sn8kesec"
+  },
+  "repository": "https://github.com/sn8kesec/agentic-workflow"
+}

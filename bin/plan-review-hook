@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse hook for ExitPlanMode: cross-review the plan with xreview before the user sees it.
+
+Plan mode keeps the model to read-only actions, so the model can't run xreview itself. The harness runs this
+hook outside that limit. The first ExitPlanMode call runs Pass 1 and returns the findings to Claude instead of
+showing the plan. After Claude revises the plan file, the next call runs the one follow-up. A call after the
+follow-up, or after Pass 1 with the plan unchanged, goes to the user's approval prompt as usual.
+
+An unavailable review keeps the proposal private. The hook returns the blocker to Claude.
+"""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+GIT_CONTEXT = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CEILING_DIRECTORIES",
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+ENV = {key: value for key, value in os.environ.items()
+       if key not in GIT_CONTEXT and not key.startswith("GIT_CONFIG_")}
+PASS_TIMEOUT = 1500  # seconds for xreview's whole pass, so it fails cleanly and records the failure itself
+RUN_TIMEOUT = 1700  # seconds before the hook stops xreview's process group; the installed hook allows 1800
+REPORT_CHARS = 8000  # Claude Code's hooks reference caps additionalContext at 10,000 characters
+
+
+def emit(output):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **output}}))
+    sys.exit(0)
+
+
+def deny(reason):
+    emit({"permissionDecision": "deny", "permissionDecisionReason": reason})
+
+
+def load_state(path):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+@contextmanager
+def open_directory(path):
+    if not path.is_absolute() or ".." in path.parts:
+        raise OSError(f"not an absolute directory path: {path}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            try:
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def open_regular(directory, name, flags):
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(fd)
+        raise OSError(f"not a regular file with a single link: {name}")
+    return fd
+
+
+def exclude_checkout_copy(path, directory):
+    rule = b"/*\n"
+    try:
+        fd = open_regular(directory, ".gitignore", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except FileExistsError:
+        fd = open_regular(directory, ".gitignore", os.O_RDONLY)
+        with os.fdopen(fd, "rb") as file:
+            if file.read(len(rule) + 1) != rule:
+                raise OSError("the plan review directory has a custom .gitignore")
+    else:
+        with os.fdopen(fd, "wb") as file:
+            file.write(rule)
+    try:
+        tracked = subprocess.run(["git", "ls-files", "-z", "--", "."], cwd=path.parent, env=ENV,
+                                 capture_output=True, timeout=10)
+        ignored = subprocess.run(["git", "check-ignore", "-q", "--", path.name], cwd=path.parent, env=ENV,
+                                 capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired as error:
+        raise OSError("Git timed out while checking the plan review directory") from error
+    if tracked.returncode or tracked.stdout or ignored.returncode:
+        raise OSError("Git does not exclude the entire plan review directory")
+
+
+def write_copy(path, text):
+    with open_directory(path.parent) as directory:
+        if path.parent.name == "plan-review" and path.parent.parent.name == ".xreview-logs":
+            exclude_checkout_copy(path, directory)
+        fd = open_regular(directory, path.name, os.O_WRONLY | os.O_CREAT)
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.truncate(0)
+            file.write(text)
+
+
+def save_state(path, state):
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.")
+    try:
+        with os.fdopen(fd, "w") as file:
+            json.dump(state, file)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def brief_for(text):
+    for line in text.splitlines():
+        title = line.strip().lstrip("#").strip()
+        if title:
+            return title[:200]
+    return "Plan review"
+
+
+def trimmed(report, receipt):
+    report = report.strip()
+    if len(report) > REPORT_CHARS:
+        report = report[:REPORT_CHARS].rstrip() + f"\n\n[report cut here; read the rest in {receipt}]"
+    return report
+
+
+def resolved_base(path):
+    try:
+        return path.resolve()
+    except RuntimeError as error:
+        raise OSError(f"could not resolve {path}: {error}") from error
+
+
+def state_directory():
+    base = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not base.is_absolute():
+        base = Path.home() / ".local/state"
+    return resolved_base(base) / "claude-skills/plan-review"
+
+
+def copy_dir(cwd):
+    """Where a cycle's plan copy goes: the project's .xreview-logs, so reviewers get the project's files."""
+    if cwd:
+        try:
+            top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True,
+                                 text=True, timeout=30, env=ENV).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            top = ""
+        if top:
+            return resolved_base(Path(top)) / ".xreview-logs/plan-review"
+    return state_directory() / "plans"
+
+
+def checkout_head(cwd):
+    if not cwd:
+        return None
+    try:
+        return subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, capture_output=True,
+                              text=True, timeout=10, env=ENV).stdout.strip() or None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def run_xreview(xreview, plan_path, brief, cwd, previous=None, retry=None):
+    cmd = [xreview, "plan", str(plan_path), "--author-family", "claude", "--brief", brief,
+           "--pass-timeout", str(PASS_TIMEOUT)]
+    if retry:
+        cmd += ["--retry-failed", retry]
+    elif previous:
+        cmd += ["--previous", previous]
+    env = {**ENV, "XREVIEW_BACKEND": "cli"}  # a hook can't dispatch T3 native reviewers
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+    except OSError as e:
+        return None, "", f"could not start xreview ({e})", None
+    try:
+        out, err = proc.communicate(timeout=RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # SIGTERM lets xreview stop the reviewer CLIs it started in their own sessions; then force it.
+        for sig, grace in ((signal.SIGTERM, 30), (signal.SIGKILL, None)):
+            try:
+                os.killpg(proc.pid, sig)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=grace)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        return None, "", f"xreview did not finish within {RUN_TIMEOUT} seconds", None
+    found = re.findall(r"^xreview: saved receipt (.+)$", err, re.M)
+    receipt = found[-1].strip() if found else None
+    if proc.returncode != 0 or not receipt:
+        tail = "\n".join(err.strip().splitlines()[-12:])
+        return None, out, f"xreview exited {proc.returncode} without a completed review:\n{tail}", receipt
+    return receipt, out, "", None
+
+
+def main():
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    if not isinstance(data, dict) or data.get("tool_name") != "ExitPlanMode":
+        return
+    if os.environ.get("XREVIEW_CHILD"):
+        return  # a reviewer session started by xreview never reviews its own plans
+    opt_out = Path.home() / ".local/state/claude-skills/plan-review-disabled"
+    if (opt_out.is_file() and not opt_out.is_symlink()
+            and opt_out.read_bytes() == b"disabled by bin/install --disable-plan-review\n"):
+        return
+    if os.environ.get("XREVIEW_PLAN_HOOK") == "off":
+        deny("Plan approval is blocked because XREVIEW_PLAN_HOOK=off disables the required review.")
+    tool_input = data.get("tool_input") or {}
+    plan_file = tool_input.get("planFilePath")
+    plan_text = tool_input.get("plan")
+    if plan_file and Path(plan_file).is_file():
+        plan_file = Path(plan_file).resolve()
+        text = plan_file.read_text()
+        key_source = str(plan_file)
+    elif isinstance(plan_text, str) and plan_text.strip():
+        plan_file, text = None, plan_text
+        key_source = "session:" + str(data.get("session_id") or f"{data.get('cwd')}:{hashlib.sha256(text.encode()).hexdigest()}")
+    else:
+        deny("Plan approval is blocked because the review hook found no plan text.")
+    xreview = shutil.which("xreview") or str(ROOT / "bin/xreview")
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    key = hashlib.sha256(key_source.encode()).hexdigest()[:20]
+    state_path = state_directory() / f"{key}.json"
+    cwd = data.get("cwd") if data.get("cwd") and Path(data["cwd"]).is_dir() else None
+    edit_target = f"the plan file at {plan_file}" if plan_file else "the plan you pass to ExitPlanMode"
+    with open_directory(state_path.parent) as directory:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            deny("Plan approval is blocked because the plan review state directory is writable by other users.")
+        fd = open_regular(directory, state_path.with_suffix(".lock").name, os.O_WRONLY | os.O_CREAT)
+    with os.fdopen(fd, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            deny("This plan's review is already running. Wait for its result before requesting approval.")
+        review_plan(xreview, text, digest, key, state_path, cwd, edit_target)
+
+
+def review_plan(xreview, text, digest, key, state_path, cwd, edit_target):
+    state = load_state(state_path)
+    head = checkout_head(cwd)
+    if state.get("reviewed_digest") == digest:
+        if not state.get("published"):
+            save_state(state_path, {**state, "published": True})
+        return
+    failed_snapshot_changed = state.get("failed_receipt") and (
+        state.get("failed_digest") != digest or state.get("failed_head") != head)
+    if state.get("reviewed_digest") or state.get("done") or failed_snapshot_changed:
+        # Review a new proposal or checkout on a new copy without resetting the old cycle.
+        state = {"cycle": state.get("cycle", 0)}
+    elif state.get("pass1") and not state.get("copy"):
+        state = {"cycle": state.get("cycle", 0)}  # a cycle from before copies existed: start a new one
+    elif state.get("pass1") and state.get("digest") == digest:
+        save_state(state_path, {**state, "reviewed_digest": digest, "published": True, "at": time.time()})
+        return  # unchanged after Pass 1: no follow-up
+
+    if state.get("pass1"):
+        copy = Path(state["copy"])
+        try:
+            write_copy(copy, text)
+        except OSError as e:
+            receipt, report, error, failed = None, "", f"could not write the plan copy {copy} ({e})", None
+        else:
+            receipt, report, error, failed = run_xreview(
+                xreview, copy, brief_for(text), cwd, previous=state["pass1"], retry=state.get("failed_receipt"))
+        if not receipt:
+            blocker = ("Plan approval is blocked until the follow-up cross-review completes. "
+                       f"Report the blocker without showing the plan. Retry after resolving it:\n{error}")
+            save_state(state_path, {**state, "failed_digest": digest,
+                                    "failed_head": head, "failed_receipt": failed or state.get("failed_receipt"),
+                                    "at": time.time()})
+            deny(blocker)
+        save_state(state_path, {"cycle": state["cycle"], "reviewed_digest": digest,
+                                "followup": receipt, "at": time.time()})
+        deny(f"The follow-up cross-review of this plan is done (receipt: {receipt}). "
+             "Keep the reviewed text unchanged for this cycle. Report disagreements separately. "
+             "Follow the Handoff decisions rule. Use AskUserQuestion when it can collect the answer. "
+             "Wait for any answer that affects the plan before calling ExitPlanMode again to show the plan to the user.\n\n"
+             + trimmed(report, receipt))
+
+    # Each cycle reviews its own copy: xreview allows one Pass 1 and one follow-up per file, and it builds the
+    # reviewers' snapshot from the git checkout that holds the file, so the copy goes in the project's checkout.
+    cycle = state["cycle"] if state.get("failed_receipt") else state.get("cycle", 0) + 1
+    copy = Path(state["copy"]) if state.get("failed_receipt") else copy_dir(cwd) / f"xreview-plan-{key}-c{cycle}.md"
+    try:
+        write_copy(copy, text)
+    except OSError as e:
+        receipt, report, error, failed = None, "", f"could not write the plan copy {copy} ({e})", None
+    else:
+        receipt, report, error, failed = run_xreview(xreview, copy, brief_for(text), cwd,
+                                                    retry=state.get("failed_receipt"))
+    if not receipt:
+        blocker = ("Plan approval is blocked until cross-review completes. "
+                   f"Report the blocker without showing the plan. Retry after resolving it:\n{error}")
+        save_state(state_path, {"cycle": cycle, "copy": str(copy), "failed_digest": digest,
+                                "failed_head": head, "failed_receipt": failed or state.get("failed_receipt"),
+                                "at": time.time()})
+        deny(blocker)
+    save_state(state_path, {"cycle": cycle, "copy": str(copy), "pass1": receipt, "digest": digest, "at": time.time()})
+    deny(f"Cross-review Pass 1 of this plan is done (receipt: {receipt}). The plan has not gone to the user yet. "
+         f"Reconcile the findings under the cross-review rule and edit {edit_target}. "
+         "Follow the Handoff decisions rule. Use AskUserQuestion when it can collect the answer. "
+         "Wait for any answer that affects the plan before calling ExitPlanMode "
+         "again: if the plan changed, the hook runs the one follow-up; if it did not, the plan goes to the user."
+         "\n\n" + trimmed(report, receipt))
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, UnicodeError) as error:
+        deny(f"Plan approval is blocked because the review hook could not read or save its files: {error}")
