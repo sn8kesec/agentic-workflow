@@ -1,0 +1,262 @@
+[
+  {
+    "skill": "clarify-and-reuse",
+    "should_trigger": true,
+    "prompt": "Build a job that sends me a digest of failed checks every morning. I already use a few GitHub notification tools."
+  },
+  {
+    "skill": "clarify-and-reuse",
+    "should_trigger": true,
+    "prompt": "Add address validation at checkout. Search our repo and established libraries before writing a validator."
+  },
+  {
+    "skill": "clarify-and-reuse",
+    "should_trigger": false,
+    "prompt": "Sort these six names alphabetically. Return one per line."
+  },
+  {
+    "skill": "clarify-and-reuse",
+    "should_trigger": false,
+    "prompt": "Replace the displayed label 'Owner' with 'Maintainer' on the settings page. The existing field and behavior stay the same."
+  },
+  {
+    "skill": "cross-review",
+    "should_trigger": true,
+    "prompt": "Have Opus and Gemini review this migration plan before I approve it."
+  },
+  {
+    "skill": "cross-review",
+    "should_trigger": true,
+    "prompt": "I pushed the last fix to the draft PR. Run the required review before making it ready."
+  },
+  {
+    "skill": "cross-review",
+    "should_trigger": false,
+    "prompt": "What is the difference between squash merging and rebasing? I don't have a PR to review."
+  },
+  {
+    "skill": "cross-review",
+    "should_trigger": false,
+    "prompt": "Summarize the two review comments on PR 41 for me. I only need to know what they say."
+  },
+  {
+    "skill": "infer-user-intent",
+    "should_trigger": true,
+    "prompt": "You made the PR description too long again. Lead with the change and keep the testing note to one line."
+  },
+  {
+    "skill": "infer-user-intent",
+    "should_trigger": true,
+    "prompt": "When I say 'refresh this host,' run the safe refresh yourself. You've handed me the command twice now."
+  },
+  {
+    "skill": "infer-user-intent",
+    "should_trigger": false,
+    "prompt": "What is the current head of this branch?"
+  },
+  {
+    "skill": "infer-user-intent",
+    "should_trigger": false,
+    "prompt": "Quote what the maintainer wrote about naming conventions in the thread."
+  },
+  {
+    "skill": "linked-environments",
+    "should_trigger": true,
+    "prompt": "The signed build can only run on my linked Mac mini. Run the tests and archive it there."
+  },
+  {
+    "skill": "linked-environments",
+    "should_trigger": true,
+    "prompt": "The migration tool is installed on my linked VPS. Use that machine to check its version."
+  },
+  {
+    "skill": "linked-environments",
+    "should_trigger": false,
+    "prompt": "Run the unit tests in this checkout on the current machine."
+  },
+  {
+    "skill": "linked-environments",
+    "should_trigger": false,
+    "prompt": "Explain the difference between a symbolic link and a hard link on macOS."
+  },
+  {
+    "skill": "ludus-cli",
+    "should_trigger": true,
+    "prompt": "Which Ludus command lists the range snapshots, and how do I restore one by name?"
+  },
+  {
+    "skill": "ludus-cli",
+    "should_trigger": true,
+    "prompt": "What do the columns in the output of ludus templates list mean?"
+  },
+  {
+    "skill": "ludus-cli",
+    "should_trigger": false,
+    "prompt": "Compare the sizing and prerequisites for the three standard Ludus labs."
+  },
+  {
+    "skill": "ludus-cli",
+    "should_trigger": false,
+    "prompt": "Review this range YAML for duplicate VM names and overlapping IP addresses."
+  },
+  {
+    "skill": "ludus-environment-guide",
+    "should_trigger": true,
+    "prompt": "I have 32 GB of RAM. Which basic Ludus Active Directory lab fits, and what templates do I need?"
+  },
+  {
+    "skill": "ludus-environment-guide",
+    "should_trigger": true,
+    "prompt": "I want a small Elastic lab for endpoint monitoring. What should I set up first?"
+  },
+  {
+    "skill": "ludus-environment-guide",
+    "should_trigger": false,
+    "prompt": "Our existing Ludus domain controller won't resolve DNS after the router came back up."
+  },
+  {
+    "skill": "ludus-environment-guide",
+    "should_trigger": false,
+    "prompt": "What's the syntax for deleting one named snapshot with the Ludus CLI?"
+  },
+  {
+    "skill": "ludus-range-config",
+    "should_trigger": true,
+    "prompt": "Review my Ludus YAML. The domain controller and workstation should be on separate VLANs."
+  },
+  {
+    "skill": "ludus-range-config",
+    "should_trigger": true,
+    "prompt": "Add a Windows client VM to this range config and join it to the existing AD domain."
+  },
+  {
+    "skill": "ludus-range-config",
+    "should_trigger": false,
+    "prompt": "The build failed at the template download. Can you tell from the log what went wrong?"
+  },
+  {
+    "skill": "ludus-range-config",
+    "should_trigger": false,
+    "prompt": "How much free storage should I have before deploying a standard SCCM lab?"
+  },
+  {
+    "skill": "ludus-troubleshooting",
+    "should_trigger": true,
+    "prompt": "Ludus finished deploying, but the client failed to join the domain. Here are the join logs."
+  },
+  {
+    "skill": "ludus-troubleshooting",
+    "should_trigger": true,
+    "prompt": "WireGuard connects to the Ludus router, but the Windows machines are unreachable. Can you trace where it fails?"
+  },
+  {
+    "skill": "ludus-troubleshooting",
+    "should_trigger": false,
+    "prompt": "I haven't deployed anything yet. Help me pick a starter lab for Group Policy practice."
+  },
+  {
+    "skill": "ludus-troubleshooting",
+    "should_trigger": false,
+    "prompt": "Add a second subnet to my range YAML and check for address collisions before I deploy."
+  },
+  {
+    "skill": "reconcile-threads",
+    "should_trigger": true,
+    "prompt": "Two T3 threads started on the installer this morning. See whether they overlap and coordinate who keeps which changes."
+  },
+  {
+    "skill": "reconcile-threads",
+    "should_trigger": true,
+    "prompt": "Compare the open checkout and PR in each of the three active billing threads before we start the migration."
+  },
+  {
+    "skill": "reconcile-threads",
+    "should_trigger": false,
+    "prompt": "What changed between the last two commits in this checkout?"
+  },
+  {
+    "skill": "reconcile-threads",
+    "should_trigger": false,
+    "prompt": "Read this archived T3 thread and tell me what error the final run reported."
+  },
+  {
+    "skill": "release-review",
+    "should_trigger": true,
+    "prompt": "Review v2.4.0-rc1 before we tag it, including which generated files and notes will ship."
+  },
+  {
+    "skill": "release-review",
+    "should_trigger": true,
+    "prompt": "We're about to make the installation wiki public. Review the pages and attachments first."
+  },
+  {
+    "skill": "release-review",
+    "should_trigger": false,
+    "prompt": "Open a draft PR for this README typo in our private repo."
+  },
+  {
+    "skill": "release-review",
+    "should_trigger": false,
+    "prompt": "Show me which private checkpoint tags already exist. Don't create a release."
+  },
+  {
+    "skill": "repo-hygiene",
+    "should_trigger": true,
+    "prompt": "Audit my GitHub repos for branches left after merges, stale PRs, and leftover local worktrees."
+  },
+  {
+    "skill": "repo-hygiene",
+    "should_trigger": true,
+    "prompt": "We finished the merge pass. Check which merged branches and old stashes can be cleaned up."
+  },
+  {
+    "skill": "repo-hygiene",
+    "should_trigger": false,
+    "prompt": "Explain how git worktree add differs from cloning the repo again."
+  },
+  {
+    "skill": "repo-hygiene",
+    "should_trigger": false,
+    "prompt": "Fix the failing unit test on this branch. Leave the other branches and PRs alone."
+  },
+  {
+    "skill": "skill-publish",
+    "should_trigger": true,
+    "prompt": "Turn this checklist into a personal skill so my other sessions can load it."
+  },
+  {
+    "skill": "skill-publish",
+    "should_trigger": true,
+    "prompt": "Update my existing repo-hygiene skill to cover orphaned worktrees and open a PR."
+  },
+  {
+    "skill": "skill-publish",
+    "should_trigger": false,
+    "prompt": "Explain how reusable skills differ from project instructions."
+  },
+  {
+    "skill": "skill-publish",
+    "should_trigger": false,
+    "prompt": "Follow the existing writing rules when you rewrite this note."
+  },
+  {
+    "skill": "writing-rules",
+    "should_trigger": true,
+    "prompt": "Draft the PR description using my usual writing rules. Include what changed and how I verified it."
+  },
+  {
+    "skill": "writing-rules",
+    "should_trigger": true,
+    "prompt": "Write a plain-English summary of the flaky tests for the team."
+  },
+  {
+    "skill": "writing-rules",
+    "should_trigger": false,
+    "prompt": "Return the status code alone as an integer."
+  },
+  {
+    "skill": "writing-rules",
+    "should_trigger": false,
+    "prompt": "Translate this sentence literally. For this exercise, ignore my usual writing rules."
+  }
+]

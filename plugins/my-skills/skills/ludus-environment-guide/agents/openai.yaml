@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ludus Environment Guide"
+  short_description: "Choose and deploy pre-built Ludus lab environments"
+  default_prompt: "Use $ludus-environment-guide to choose a Ludus environment for administration or security monitoring and check its prerequisites."

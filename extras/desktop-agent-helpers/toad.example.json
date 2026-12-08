@@ -1,0 +1,21 @@
+{
+    "ui": {
+        "theme": "tokyo-night",
+        "sessions-bar": "always",
+        "status-line": true,
+        "column": false,
+        "auto_copy": true
+    },
+    "shell": {
+        "command": "/bin/zsh",
+        "warn_dangerous": true
+    },
+    "diff": {
+        "view": "auto",
+        "annotations": true,
+        "wrap": "no-wrap"
+    },
+    "launcher": {
+        "agents": "claude.com\nopenai.com\nantigravity.google\ngrok.x.ai\nopencode.ai"
+    }
+}
