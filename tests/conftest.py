@@ -31,7 +31,7 @@ def isolated_home(tmp_path_factory, monkeypatch, windows_subprocess_python):
     for key, value in profile_env(home).items():
         monkeypatch.setenv(key, value)
     for name in ("CHIEF_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME",
-                 "XDG_STATE_HOME", "GROK_HOME", "CLAUDE_CODE_PLUGIN_DIRS", "JAIL"):
+                 "XDG_STATE_HOME", "GROK_HOME", "CLAUDE_CODE_PLUGIN_DIRS", "CLAUDE_EFFORT", "JAIL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))

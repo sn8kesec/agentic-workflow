@@ -101,9 +101,10 @@ ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 def command_uses_vendor(command, vendor):
     if sys.platform == "win32":
         import base64
-        prefix = "powershell.exe -NoProfile -EncodedCommand "
-        assert command.startswith(prefix)
-        command = base64.b64decode(command[len(prefix):]).decode("utf-16-le")
+        executable, payload = command.rsplit(" -NoProfile -EncodedCommand ", 1)
+        executable = Path(executable.strip('"'))
+        assert executable.is_absolute() and executable.name.lower() == "powershell.exe"
+        command = base64.b64decode(payload).decode("utf-16-le")
     return f"--vendor {vendor}" in command
 
 

@@ -101,6 +101,10 @@ def open_regular(directory, name, flags):
     return fd
 
 
+def git_run(args, **kwargs):
+    return subprocess.run(platform.command_words(["git", *args], ENV), env=ENV, **kwargs)
+
+
 def exclude_checkout_copy(path, directory):
     rule = b"/*\n"
     try:
@@ -114,9 +118,9 @@ def exclude_checkout_copy(path, directory):
         with os.fdopen(fd, "wb") as file:
             file.write(rule)
     try:
-        tracked = subprocess.run(["git", "ls-files", "-z", "--", "."], cwd=path.parent, env=ENV,
+        tracked = git_run(["ls-files", "-z", "--", "."], cwd=path.parent,
                                  capture_output=True, timeout=10)
-        ignored = subprocess.run(["git", "check-ignore", "-q", "--", path.name], cwd=path.parent, env=ENV,
+        ignored = git_run(["check-ignore", "-q", "--", path.name], cwd=path.parent,
                                  capture_output=True, timeout=10)
     except subprocess.TimeoutExpired as error:
         raise OSError("Git timed out while checking the plan review directory") from error
@@ -181,8 +185,8 @@ def copy_dir(cwd):
     """Where a cycle's plan copy goes: the project's .xreview-logs, so reviewers get the project's files."""
     if cwd:
         try:
-            top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True,
-                                 text=True, timeout=30, env=ENV,
+            top = git_run(["-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True,
+                          text=True, timeout=30,
                                  **({"encoding": "utf-8", "errors": "replace"} if platform.WINDOWS else {})).stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
             top = ""
@@ -191,9 +195,9 @@ def copy_dir(cwd):
             logs = root / ".xreview-logs"
             if platform.WINDOWS:
                 try:
-                    result = subprocess.run(
-                        ["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
-                        capture_output=True, encoding="utf-8", errors="replace", timeout=30, env=ENV,
+                    result = git_run(
+                        ["-C", str(root), "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+                        capture_output=True, encoding="utf-8", errors="replace", timeout=30,
                     )
                 except subprocess.TimeoutExpired as error:
                     raise OSError("timed out locating Git's local exclude file for the plan review") from error
@@ -202,9 +206,9 @@ def copy_dir(cwd):
                     raise OSError("could not locate Git's local exclude file for the plan review")
                 platform.append_git_excludes(exclude, (b"/.xreview-logs/plan-review/",))
                 try:
-                    ignored = subprocess.run(
-                        ["git", "-C", str(root), "check-ignore", "-q", "--", ".xreview-logs/plan-review/xreview-probe.md"],
-                        capture_output=True, timeout=30, env=ENV,
+                    ignored = git_run(
+                        ["-C", str(root), "check-ignore", "-q", "--", ".xreview-logs/plan-review/xreview-probe.md"],
+                        capture_output=True, timeout=30,
                     )
                 except subprocess.TimeoutExpired as error:
                     raise OSError("timed out verifying Git ignores the private plan review directory") from error
@@ -219,8 +223,8 @@ def checkout_head(cwd):
     if not cwd:
         return None
     try:
-        return subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=cwd, capture_output=True,
-                              text=True, timeout=10, env=ENV).stdout.strip() or None
+        return git_run(["rev-parse", "--verify", "HEAD"], cwd=cwd, capture_output=True,
+                       text=True, timeout=10).stdout.strip() or None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -302,11 +306,10 @@ def main():
         key_source = "session:" + str(data.get("session_id") or f"{data.get('cwd')}:{hashlib.sha256(text.encode()).hexdigest()}")
     else:
         deny("Plan approval is blocked because the review hook found no plan text.")
-    xreview = shutil.which("xreview")
-    if platform.WINDOWS and (not xreview or Path(xreview).suffix.lower() in (".cmd", ".bat")):
+    if platform.WINDOWS:
         xreview = [sys.executable, "-X", "utf8", "-I", str(ROOT / "bin/xreview")]
-    elif not xreview:
-        xreview = str(ROOT / "bin/xreview")
+    else:
+        xreview = shutil.which("xreview") or str(ROOT / "bin/xreview")
     digest = hashlib.sha256(text.encode()).hexdigest()
     key = hashlib.sha256(key_source.encode()).hexdigest()[:20]
     state_path = state_directory() / f"{key}.json"

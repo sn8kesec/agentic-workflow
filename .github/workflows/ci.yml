@@ -17,6 +17,7 @@ jobs:
       - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: "22"
+      # The validator reads manifests locally and does not sign in.
       - name: Validate the Claude plugin and marketplace
         run: |
           npm install -g @anthropic-ai/claude-code@2.1.296
@@ -57,4 +58,4 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install pytest==8.3.5
       - run: python -X utf8 -m pytest -q
-      - run: python -I scripts/build.py --check
+      - run: python -X utf8=0 -I scripts/build.py --check

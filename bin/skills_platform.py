@@ -55,7 +55,24 @@ def is_reparse(path):
         return False
 
 
-_POWERSHELL_COMMAND = "powershell.exe -NoProfile -EncodedCommand "
+_LEGACY_POWERSHELL_COMMAND = "powershell.exe -NoProfile -EncodedCommand "
+_POWERSHELL_ARGUMENTS = " -NoProfile -EncodedCommand "
+
+
+def command_words(words, env=None):
+    return executable_words(words, env) if WINDOWS else words
+
+
+def system_powershell():
+    if WINDOWS:
+        directory = ctypes.create_unicode_buffer(32768)
+        size = kernel.GetSystemDirectoryW(directory, len(directory))
+        if not 0 < size < len(directory):
+            raise OSError("could not locate the Windows system directory")
+        system = PureWindowsPath(directory.value)
+    else:
+        system = PureWindowsPath(r"C:\Windows\System32")
+    return str(system / "WindowsPowerShell" / "v1.0" / "powershell.exe")
 _PS_SINGLE_QUOTE = re.compile("['\u2018\u2019\u201a\u201b]")
 _PS_QUOTE_PAIR = re.compile(rf"({_PS_SINGLE_QUOTE.pattern})\1")
 
@@ -78,23 +95,32 @@ def _python_hook_code(script, args, executable, quote):
     )
 
 
+def _powershell_hook_prefix():
+    # The same command is parsed by Git Bash, cmd.exe, and PowerShell.
+    return PureWindowsPath(system_powershell()).as_posix() + _POWERSHELL_ARGUMENTS
+
+
 def python_command(script, *args, executable=None):
     code = _python_hook_code(script, args, str(executable or sys.executable), _ps_literal)
-    return _POWERSHELL_COMMAND + base64.b64encode(code.encode("utf-16-le")).decode("ascii")
+    return _powershell_hook_prefix() + base64.b64encode(code.encode("utf-16-le")).decode("ascii")
 
 
 def is_python_command(command, script, *args):
-    if not isinstance(command, str) or not command.startswith(_POWERSHELL_COMMAND):
+    if not isinstance(command, str):
+        return False
+    prefix = _powershell_hook_prefix()
+    stored_prefix = next((form for form in (prefix, _LEGACY_POWERSHELL_COMMAND) if command.startswith(form)), None)
+    if stored_prefix is None:
         return False
     try:
-        code = base64.b64decode(command[len(_POWERSHELL_COMMAND):], validate=True).decode("utf-16-le")
+        code = base64.b64decode(command[len(stored_prefix):], validate=True).decode("utf-16-le")
     except (ValueError, UnicodeError):
         return False
     match = re.match(r"\$s=\[Diagnostics\.ProcessStartInfo\]::new\(\);\$s\.FileName='((?:[^']|'')*)';", code)
     if not match:
         return False
     executable = _PS_QUOTE_PAIR.sub(r"\1", match[1])
-    if PureWindowsPath(executable).is_absolute() and command == python_command(script, *args, executable=executable):
+    if PureWindowsPath(executable).is_absolute() and code == _python_hook_code(script, args, executable, _ps_literal):
         return True
     # Rebuild the old command exactly so reinstall can replace a broken saved hook.
     executable = match[1].replace("''", "'")
@@ -165,6 +191,7 @@ else:
     _bind(kernel, "LocalFree", Ptr, Ptr)
     _bind(kernel, "GetCurrentProcess", w.HANDLE)
     _bind(kernel, "GetDriveTypeW", w.UINT, w.LPCWSTR)
+    _bind(kernel, "GetSystemDirectoryW", w.UINT, w.LPWSTR, w.UINT)
     _bind(kernel, "GetFileType", w.DWORD, w.HANDLE)
     _bind(kernel, "GetFileInformationByHandle", w.BOOL, w.HANDLE, ctypes.POINTER(FileInformation))
     _bind(kernel, "GetVolumeInformationByHandleW", w.BOOL, w.HANDLE, w.LPWSTR, w.DWORD, Ptr, Ptr, PULONG, w.LPWSTR, w.DWORD)
@@ -297,7 +324,8 @@ else:
 
     @contextmanager
     def _open_relative(parent, name, access, *, directory=None, disposition=FILE_OPEN,
-                       private=False, allow_reparse=False, share=SHARE_READ_WRITE, single_link=True):
+                       private=False, allow_reparse=False, share=SHARE_READ_WRITE, single_link=True,
+                       descriptor=None):
         _component(name)
         buffer = ctypes.create_unicode_buffer(name)
         length = len(name.encode("utf-16-le"))
@@ -309,7 +337,7 @@ else:
             options |= 1 if directory else 0x40
         handle = w.HANDLE()
         with ExitStack() as stack:
-            security = stack.enter_context(_security(directory)) if private and disposition != FILE_OPEN else None
+            security = stack.enter_context(_security(directory)) if private and disposition != FILE_OPEN else descriptor
             attributes = ObjectAttributes(ctypes.sizeof(ObjectAttributes), parent, ctypes.pointer(native_name),
                                           0x40, security, None)  # OBJ_CASE_INSENSITIVE
             checked_access = access | 0x100080  # SYNCHRONIZE | FILE_READ_ATTRIBUTES
@@ -342,13 +370,23 @@ else:
     def open_directory(path, *, create=False, private=False, write=False):
         """Open each child from its parent handle and retain the ancestor handles."""
         path = Path(path)
-        if str(path).startswith("\\\\?\\"):
-            path = Path(str(path)[4:])
+        if not path.is_absolute():
+            raise OSError(f"expected an absolute Windows directory: {path}")
+        # Resolve profile or project aliases in ancestors while checking the leaf.
+        if path.name:
+            path = path.parent.resolve() / path.name
         root = path.anchor
-        if not re.fullmatch(r"[a-zA-Z]:\\", root) or kernel.GetDriveTypeW(root) not in (2, 3):
+        if root.startswith("\\\\?\\") and re.fullmatch(r"[a-zA-Z]:\\", root[4:]):
+            path = Path(str(path)[4:])
+            root = path.anchor
+        if not (
+            re.fullmatch(r"[a-zA-Z]:\\", root)
+            or re.fullmatch(r"\\\\\?\\Volume\{[a-fA-F0-9-]+\}\\", root)
+        ) or kernel.GetDriveTypeW(root) not in (2, 3):
             raise OSError(f"expected a local Windows volume: {path}")
+        device_root = root if root.startswith("\\\\?\\") else "\\\\?\\" + root
         with ExitStack() as stack:
-            parent = kernel.CreateFileW("\\\\?\\" + root, READ | TRAVERSE, SHARE_READ_WRITE, None,
+            parent = kernel.CreateFileW(device_root, TRAVERSE | 0x100080, SHARE_READ_WRITE, None,
                                         3, 0x02200000, None)
             _check(parent != INVALID_HANDLE)
             stack.callback(kernel.CloseHandle, parent)
@@ -360,7 +398,7 @@ else:
                 raise OSError("the volume root cannot be used as private state")
             for number, name in enumerate(path.parts[1:], 2):
                 leaf = number == len(path.parts)
-                access = READ | TRAVERSE
+                access = (READ | TRAVERSE) if leaf else TRAVERSE
                 if leaf and write:
                     access |= WRITE
                 parent = stack.enter_context(_open_relative(
@@ -830,6 +868,28 @@ else:
     _bind(advapi, "GetSecurityDescriptorDacl", w.BOOL, Ptr, ctypes.POINTER(w.BOOL), ctypes.POINTER(Ptr),
           ctypes.POINTER(w.BOOL))
 
+    def stage_settings_file(path):
+        """Create an empty sibling with the existing settings file's DACL."""
+        name = f".{path.name}.{uuid.uuid4().hex}.tmp"
+        with open_directory(path.parent.resolve()) as parent, ExitStack() as stack:
+            source = stack.enter_context(_open_relative(
+                parent, path.name, READ_CONTROL, directory=False, share=SHARE_ALL, single_link=False,
+            ))
+            descriptor = Ptr()
+            # Request the DACL alone. The replacement gets its owner from the caller.
+            result = advapi.GetSecurityInfo(source, 1, 4, None, None, None, None, ctypes.byref(descriptor))
+            if result:
+                raise ctypes.WinError(result)
+            stack.callback(kernel.LocalFree, descriptor)
+            with _open_relative(parent, name, WRITE | DELETE, directory=False, disposition=FILE_CREATE,
+                                descriptor=descriptor) as replacement:
+                try:
+                    fd = _descriptor(replacement, os.O_WRONLY)
+                except BaseException:
+                    _delete(replacement)
+                    raise
+                return fd, str(path.with_name(name))
+
     def set_snapshot_writable(path, writable):
         with open_directory(path.parent) as parent:
             with _open_relative(parent, path.name, READ_CONTROL | WRITE_DAC, directory=path.is_dir()) as handle:
@@ -1068,16 +1128,21 @@ else:
             try:
                 while not self.stop.is_set():
                     data = self.process.stdout.read(65536)
-                    while not self.stop.is_set():
-                        try:
-                            self.chunks.put(data, timeout=0.05)
-                            break
-                        except queue.Full:
-                            continue
                     if not data:
-                        return
+                        break
+                    self._queue(data)
             except OSError:
                 pass
+            finally:
+                self._queue(b"")
+
+        def _queue(self, data):
+            while not self.stop.is_set():
+                try:
+                    self.chunks.put(data, timeout=0.05)
+                    return
+                except queue.Full:
+                    continue
 
         def read(self, limit):
             if self.ready is None:

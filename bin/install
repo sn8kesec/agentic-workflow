@@ -165,13 +165,17 @@ def atomic_write(path, old, new):
     if path.is_symlink():  # e.g. a dotfile managed by a dotfiles repo: update the real file, keep the link
         path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    if platform.WINDOWS and path.exists():
+        fd, tmp = platform.stage_settings_file(path)
+    else:
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     staged = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(new)
         if path.exists():
-            shutil.copymode(path, tmp)
+            if not platform.WINDOWS:
+                shutil.copymode(path, tmp)
             staged = str(path.parent / f".{path.name}.backup-{os.getpid()}")
             if os.path.lexists(staged):
                 os.unlink(staged)
@@ -260,7 +264,8 @@ def atomic_remove(path, old):
 def git(*args):
     env = {key: value for key, value in os.environ.items()
            if key not in GIT_CONTEXT and not key.startswith("GIT_CONFIG_")}
-    r = subprocess.run(["git", "-C", str(ROOT), *args], env=env, capture_output=True, text=True,
+    command = platform.command_words(["git", "-C", str(ROOT), *args], env)
+    r = subprocess.run(command, env=env, capture_output=True, text=True,
                        **({"encoding": "utf-8", "errors": "replace"} if platform.WINDOWS else {}))
     return r.stdout.strip() if r.returncode == 0 else None
 
@@ -1065,10 +1070,24 @@ def plan_codex_config(path, on_disk, old):
     # Any command line, quoted any way (TOML " or ', shell quotes, spaces), that runs a claude-skills
     # refresh or this clone's refresh: refuse rather than end up with two refresh hooks.
     command_lines = [l for l in rest.splitlines() if re.match(r"\s*command\s*=", l)]
-    if platform.WINDOWS:
-        command_lines = [l.replace("\\\\", "\\").replace("\\", "/") for l in command_lines]
-    if any("claude-skills/bin/refresh" in l or (ROOT / "bin/refresh").as_posix() in l
-           or (platform.WINDOWS and refresh in l) for l in command_lines):
+    def is_windows_refresh(line):
+        if not platform.WINDOWS:
+            return False
+        try:
+            import tomllib
+            saved = tomllib.loads(line).get("command")
+        except (ImportError, ValueError):
+            return False
+        return platform.is_python_command(saved, ROOT / "bin/refresh")
+
+    def mentions_refresh(line):
+        if is_windows_refresh(line):
+            return True
+        if platform.WINDOWS:
+            line = line.replace("\\\\", "\\").replace("\\", "/")
+        return "claude-skills/bin/refresh" in line or (ROOT / "bin/refresh").as_posix() in line
+
+    if any(mentions_refresh(line) for line in command_lines):
         return [], [f"{path}: a claude-skills refresh hook is still there after removing ours (edited by hand?); "
                     "fix the claude-skills hooks block by hand, then rerun"]
     new = (rest.rstrip("\n") + "\n\n" if rest.strip() else "") + f"{managed}{TOML_END}\n"
@@ -1088,7 +1107,10 @@ def toml_problem(text):
         import tomllib
     except ModuleNotFoundError:
         for exe in ("python3.14", "python3.13", "python3.12", "python3.11"):
-            path = shutil.which(exe)
+            try:
+                path = platform.executable_words([exe])[0] if platform.WINDOWS else shutil.which(exe)
+            except OSError:
+                continue
             if path:
                 r = subprocess.run([path, "-I", "-c", "import sys, tomllib; tomllib.loads(sys.stdin.read())"],
                                    input=text, capture_output=True, text=True)

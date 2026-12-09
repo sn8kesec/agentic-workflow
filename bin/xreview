@@ -1222,13 +1222,22 @@ def cleanup_snapshot(snap_parent):
         root = platform.extended_path(snap_parent)
         for directory, dirs, files in os.walk(root, topdown=True, followlinks=False):
             folder = Path(directory)
-            dirs[:] = [name for name in dirs if not platform.is_reparse(folder / name)]
-            platform.set_snapshot_writable(folder, True)
+            try:
+                dirs[:] = [name for name in dirs if not platform.is_reparse(folder / name)]
+                platform.set_snapshot_writable(folder, True)
+            except OSError:
+                dirs.clear()
+                continue
             for name in files:
                 file = folder / name
-                if not platform.is_reparse(file):
-                    platform.set_snapshot_writable(file, True)
-        shutil.rmtree(root)
+                try:
+                    if not platform.is_reparse(file):
+                        platform.set_snapshot_writable(file, True)
+                except OSError:
+                    pass
+        shutil.rmtree(root, ignore_errors=True)
+        if root.exists():
+            print(f"xreview: could not fully remove the private Windows review snapshot {snap_parent}", file=sys.stderr)
         return
     for root_str, dirs, files in os.walk(snap_parent, topdown=True, followlinks=False):
         try:
@@ -3289,10 +3298,11 @@ def reset_command(args, slot, cycles_dir, base=None):
         env = {"XREVIEW_LOG_DIR": str(Path(logs).expanduser().resolve())} if logs else None
         call = ps_invoke(words, env=env, cwd=where)
         if args.mode == "diff":
-            git = shutil.which("git")
-            if git is None:
+            try:
+                git_probe = platform.executable_words(probe)
+            except OSError:
                 return "Git is unavailable, so there is no reset command. Tell the user"
-            read_ref = ps_invoke([git, *probe[1:]], cwd=where, read_utf8=True)
+            read_ref = ps_invoke(git_probe, cwd=where, read_utf8=True)
             call = (
                 f"$ref = {read_ref}; "
                 f"if ($global:LASTEXITCODE -eq 0 -and "

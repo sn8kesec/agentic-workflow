@@ -1,6 +1,6 @@
 """bin/install (Codex links, session-start hooks, clone checks) and bin/refresh."""
 import base64, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 import pytest
 from conftest import profile_env
@@ -118,6 +118,18 @@ def test_plan_review_opt_out_survives_install(inst, monkeypatch):
 def test_windows_saved_commands_quote_paths_and_replace_old_commands(inst, monkeypatch):
     m, home = inst
     monkeypatch.setattr(m, "platform", SimpleNamespace(**{**vars(m.platform), "WINDOWS": True}))
+    if sys.platform != "win32":
+        from tempfile import mkstemp
+
+        monkeypatch.setattr(m.platform, "stage_settings_file", lambda path: mkstemp(dir=path.parent), raising=False)
+
+        def executable_words(words):
+            found = shutil.which(words[0])
+            if not found:
+                raise FileNotFoundError(words[0])
+            return [found, *words[1:]]
+
+        monkeypatch.setattr(m.platform, "executable_words", executable_words, raising=False)
     executable = r"C:\Program Files\Zoë's ‘Python’‚‛\python.exe"
     monkeypatch.setattr(m.sys, "executable", executable)
     home = home / "李's ‘Profile’‚‛"
@@ -125,8 +137,8 @@ def test_windows_saved_commands_quote_paths_and_replace_old_commands(inst, monke
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
 
     def check_command(command, script, *args):
-        program, profile, encoded, payload = command.split()
-        assert (program, profile, encoded) == ("powershell.exe", "-NoProfile", "-EncodedCommand")
+        prefix, payload = command.rsplit(" -NoProfile -EncodedCommand ", 1)
+        assert prefix == PureWindowsPath(m.platform.system_powershell()).as_posix()
         code = base64.b64decode(payload).decode("utf-16-le")
         assert r"$s.FileName='C:\Program Files\Zoë''s ‘‘Python’’‚‚‛‛\python.exe';" in code
         argument_line = subprocess.list2cmdline(["-X", "utf8", str(script), *args])
@@ -137,7 +149,7 @@ def test_windows_saved_commands_quote_paths_and_replace_old_commands(inst, monke
         assert not m.platform.is_python_command(command, script.with_name("other"), *args)
         old_code = code.replace("‘‘", "‘").replace("’’", "’").replace("‚‚", "‚").replace("‛‛", "‛")
         old_payload = base64.b64encode(old_code.encode("utf-16-le")).decode("ascii")
-        return f"{program} {profile} {encoded} {old_payload}"
+        return f"powershell.exe -NoProfile -EncodedCommand {old_payload}"
 
     changes, refused = m.plan_statusline(home)
     assert not refused
@@ -181,12 +193,19 @@ def test_windows_saved_commands_quote_paths_and_replace_old_commands(inst, monke
         apply()
     installed = config.read_text(encoding="utf-8")
     assert f"command = {json.dumps(refresh)}" in installed
-    config.write_text(installed.replace(refresh, legacy_refresh), encoding="utf-8")
+    config.write_text(installed.replace(json.dumps(refresh), json.dumps(legacy_refresh)), encoding="utf-8")
     changes, refused = m.plan_codex_hook(home)
     assert len(changes) == 1 and not refused
     for _, apply in changes:
         apply()
     assert config.read_text(encoding="utf-8") == installed
+    if sys.version_info >= (3, 11):
+        unmanaged = m.without_toml_block(installed)
+        unmanaged += f"\n[[hooks.SessionStart.hooks]]\ncommand = {json.dumps(legacy_refresh)}\n"
+        config.write_text(unmanaged, encoding="utf-8")
+        changes, refused = m.plan_codex_hook(home)
+        assert refused
+        assert not any("install the Codex" in description for description, _ in changes)
 
 
 def test_local_claude_plugin_uses_install_clone_and_keeps_existing_plugins(inst, monkeypatch):

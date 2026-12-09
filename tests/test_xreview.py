@@ -2004,8 +2004,9 @@ def test_stale_pr_followup_prints_a_command_that_is_accepted(env):
 def test_unverified_pr_prints_a_retry_command_until_attempts_run_out(env):
     repo, g = make_repo(env)
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
+    budget = "12" if sys.platform == "win32" else "4"
     stall = {"FAKE_GH_STALL": "verify"}
-    r = xr("pr", "7", "--no-post", "--pass-timeout", "4", cwd=repo, extra_env=stall)
+    r = xr("pr", "7", "--no-post", "--pass-timeout", budget, cwd=repo, extra_env=stall)
     for _ in range(2):
         assert r.returncode == 2 and "timed out" in r.stdout
         r = run_retry(next_step(r.stderr).splitlines()[1], cwd=repo, extra_env=stall)
@@ -2015,7 +2016,8 @@ def test_unverified_pr_prints_a_retry_command_until_attempts_run_out(env):
 def test_unverified_pr_retry_command_finishes_the_review(env):
     repo, g = make_repo(env)
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
-    r = xr("pr", "7", "--no-post", "--pass-timeout", "4", cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
+    budget = "12" if sys.platform == "win32" else "4"
+    r = xr("pr", "7", "--no-post", "--pass-timeout", budget, cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
     assert r.returncode == 2
     again = run_retry(next_step(r.stderr).splitlines()[1], cwd=repo)
     assert again.returncode == 0, again.stderr
@@ -2033,7 +2035,8 @@ def test_followup_validation_only_retry_does_not_rebuild_the_delta(env, monkeypa
     (repo / "a.py").write_text("x = 3\n")
     g("commit", "-qam", "follow-up")
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
-    attempt = xr("pr", "7", "--no-post", "--pass-timeout", "4", "--previous", str(saved_receipt(first)),
+    budget = "12" if sys.platform == "win32" else "4"
+    attempt = xr("pr", "7", "--no-post", "--pass-timeout", budget, "--previous", str(saved_receipt(first)),
                  cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
     assert attempt.returncode == 2, attempt.stderr
     module = load_xreview_with_fake_env(monkeypatch)
@@ -2113,6 +2116,8 @@ def test_windows_rerun_command_uses_process_start_info_for_quotes_and_native_spo
     curly_dir.mkdir()
     monkeypatch.chdir(curly_dir)
     monkeypatch.setenv("XREVIEW_LOG_DIR", str(curly_dir / "logs"))
+    if sys.platform != "win32":
+        monkeypatch.setattr(module.platform, "executable_words", lambda words: ["/usr/bin/git", *words[1:]], raising=False)
     monkeypatch.setattr(module.platform, "user_identity", lambda: "S-1-5-21-test", raising=False)
     monkeypatch.setattr(module, "current_branch", lambda *, exact: "feat/O\u2019Neil")
     diff_args = SimpleNamespace(mode="diff", target=None, merge_base="main", previous=None, retry_failed=None)
@@ -2151,6 +2156,9 @@ def test_windows_diff_reset_reads_unicode_ref_from_target_checkout(tmp_path, mon
     monkeypatch.setattr(module, "current_branch", lambda *, exact: current_branch)
     monkeypatch.setattr(module.platform, "WINDOWS", True)
     monkeypatch.setattr(module.platform, "user_identity", lambda: "S-1-5-21-test", raising=False)
+    if sys.platform != "win32":
+        git = shutil.which("git")
+        monkeypatch.setattr(module.platform, "executable_words", lambda words: [git, *words[1:]], raising=False)
     real_invoke = module.ps_invoke
 
     def invoke_with_probe(words, **kwargs):

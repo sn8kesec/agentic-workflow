@@ -68,7 +68,7 @@ On macOS, `bin/install --timer --apply` also runs `bin/refresh` every two minute
 
 ## Native Windows setup
 
-Install Git for Windows and the standard 64-bit build of CPython 3.12 with pip. Open PowerShell as your regular user. These commands create a fresh install clone. If that path already exists, verify its origin before updating it.
+Install Git for Windows and the standard 64-bit build of CPython 3.12 with pip. Open PowerShell as your regular user. If `Get-Command python.exe` finds the Microsoft Store alias under `Microsoft\WindowsApps`, set `$python` to the full path of the CPython executable you installed. These commands create a fresh install clone. If that path already exists, verify its origin before updating it.
 
 ```powershell
 $install = Join-Path $env:USERPROFILE '.claude-skills'
@@ -87,7 +87,7 @@ Open a new PowerShell window and run `xreview --help`. The Windows installer add
 
 1. Copy any `.claude-skills-backup` files you want to keep before you start. The installer keeps one backup per settings file and replaces it at each managed edit, including the commands in step 2. Stop the optional macOS timer with `~/.claude-skills/bin/install --no-timer --apply` if you enabled it. Remove the managed refresh SessionStart entries from Claude and Codex settings before removing any other settings, then restart those clients. Include custom config directories where you installed the hooks.
 2. If you pinned the clone in detached HEAD, run `git -C ~/.claude-skills switch main` first. `--uninstall-optional` requires the clone to be on `main`. Run `~/.claude-skills/bin/install --disable-plan-review --apply` and `~/.claude-skills/bin/install --uninstall-optional --apply`. Remove the managed Codex and Grok status-line entries if you used them. Remove the plugin in the account or marketplace where you installed it. For the local plugin, remove the install clone’s plugin path from `CLAUDE_CODE_PLUGIN_DIRS` in Claude settings and remove the adjacent `.claude-skills-local-plugin` marker.
-3. Remove the marked rule blocks from your agent settings and the marked PATH block from your shell files. On Windows, remove the installer's launcher directory from your user PATH if you no longer use it. Remove only skill and tool links that point into the install clone. Remove a Windows junction itself and leave its target in place. Inspect `.claude-skills-backup` files before removing them, since they can hold previous user settings.
+3. Remove the marked rule blocks from your agent settings and the marked PATH block from your shell files. On Windows, remove the installer's launcher directory from your user PATH if you no longer use it. Remove the installer-created `xreview.exe` from `%USERPROFILE%\.local\bin` on Windows. Remove only skill and tool links that point into the install clone. Remove a Windows junction itself and leave its target in place. Inspect `.claude-skills-backup` files before removing them, since they can hold previous user settings.
 4. Remove the install clone last.
 
 On Windows, run the installer commands in step 2 through the same CPython interpreter you used for setup:

@@ -37,7 +37,7 @@ def git(directory, *args, allowed=(0,)):
     env = {key: value for key, value in os.environ.items() if key not in STRIPPED_ENV}
     env["LC_ALL"] = "C"
     result = subprocess.run(
-        ["git", "-C", str(directory), *args],
+        platform.command_words(["git", "-C", str(directory), *args], env),
         env=env, capture_output=True,
     )
     if result.returncode not in allowed:

@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -21,7 +22,8 @@ def platform():
     return module
 
 
-def test_saved_python_command_executes_in_windows_powershell(platform, tmp_path):
+@pytest.mark.parametrize("shell", ["bash", "cmd", "powershell"])
+def test_saved_python_command_executes_in_windows_shell(platform, tmp_path, shell):
     from windows_test_support import disposable_interpreter
 
     directory = tmp_path / "Zoë's ‘工具’‚‛"
@@ -29,11 +31,78 @@ def test_saved_python_command_executes_in_windows_powershell(platform, tmp_path)
     script = directory / "O'Reilly’s probe.py"
     script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(7)\n", encoding="utf-8")
     args = ["--vendor", "claude", "‘李’'‚‛"]
-    command = platform.python_command(script, *args, executable=executable).split()
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    result = subprocess.run([str(powershell), *command[1:]], capture_output=True, timeout=30)
+    command = platform.python_command(script, *args, executable=executable)
+    if shell == "bash":
+        git = Path(platform.executable_words(["git"])[0])
+        git_root = git.parent.parent
+        candidates = [git_root / "bin/bash.exe", git_root / "usr/bin/bash.exe", git_root / "usr/bin/sh.exe"]
+        if os.environ.get("ProgramFiles"):
+            candidates.append(Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe")
+        bash = next((str(path) for path in candidates if path.is_file()), shutil.which("bash.exe"))
+        if bash is None or bash.casefold().endswith(r"system32\bash.exe"):
+            pytest.skip("Git for Windows Bash is unavailable")
+        argv = [bash, "-c", command]
+    elif shell == "cmd":
+        argv = [str(Path(platform.system_powershell()).parents[2] / "cmd.exe"), "/d", "/c", command]
+    else:
+        script = command + "\nexit $LASTEXITCODE"
+        argv = [platform.system_powershell(), "-NoProfile", "-Command", script]
+    result = subprocess.run(argv, capture_output=True, timeout=30)
     assert result.returncode == 7, result.stderr
     assert json.loads(result.stdout) == args
+
+
+def test_git_resolution_ignores_the_current_directory(platform, tmp_path, monkeypatch):
+    trusted = tmp_path / "bin"
+    trusted.mkdir()
+    (tmp_path / "git.exe").touch()
+    (trusted / "git.exe").touch()
+    monkeypatch.chdir(tmp_path)
+    argv = platform.executable_words(["git", "--version"], env={"PATH": os.pathsep.join((".", str(trusted)))})
+    assert argv == [str(trusted / "git.exe"), "--version"]
+
+
+@pytest.mark.parametrize("junction", [False, True])
+def test_settings_replacement_keeps_protected_acl(platform, tmp_path, monkeypatch, junction):
+    import runpy
+
+    root = MODULE.parents[1]
+    atomic_write = runpy.run_path(str(root / "bin/install"))["atomic_write"]
+    replace_atomic = runpy.run_path(str(root / "extras/tui-statusline/install.py"))["replace_atomic"]
+    folder = tmp_path / "private"
+    platform.private_mkdir(folder)
+    physical = folder
+    if junction:
+        def missing_privilege(*args, **kwargs):
+            error = OSError("no symlink privilege")
+            error.winerror = 1314
+            raise error
+
+        monkeypatch.setattr(Path, "symlink_to", missing_privilege)
+        folder = tmp_path / "settings-link"
+        platform.create_directory_link(tmp_path, folder.name, physical)
+        assert folder.is_junction()
+    for name, write in (("settings", lambda path: atomic_write(path, "old", "new")),
+                        ("statusline", lambda path: replace_atomic(path, "new"))):
+        path = folder / name
+        with platform.open_directory(physical, private=True, write=True) as directory:
+            with platform.staging_file(directory, name, mode="w") as stream:
+                stream.write("old")
+        write(path)
+        assert platform.private_read(physical / name) == "new"
+
+
+def test_reviewer_pipe_signals_eof_after_read_error(platform):
+    from types import SimpleNamespace
+
+    class ClosedPipe:
+        def read(self, size):
+            raise OSError("pipe closed")
+
+    pipes = platform.ReviewPipes(SimpleNamespace(stdout=ClosedPipe()), None)
+    pipes._receive()
+    assert pipes.select(0)
+    assert pipes.read(1) == b""
 
 
 def test_byte_range_locks_ignore_the_stream_position(platform, tmp_path):
@@ -118,9 +187,17 @@ def test_junction_fallback_stale_target_and_safe_removal(platform, tmp_path, mon
     assert (mount / "kept").read_bytes() == b"untouched"
     with pytest.raises(OSError, match="changed while installing"):
         platform.remove_link(mount, tmp_path / "other")
+    private = mount / "private"
+    platform.private_mkdir(private)
+    with platform.open_directory(private, private=True, write=True) as directory:
+        with platform.staging_file(directory, "record", mode="w") as stream:
+            stream.write("données")
+    assert platform.private_read(target / "private/record") == "données"
     with pytest.raises(OSError):
-        with platform.open_directory(mount):
+        with platform.open_directory(mount, private=True):
             pass
+    (target / "private/record").unlink()
+    (target / "private").rmdir()
     platform.remove_link(mount, target)
     assert not mount.exists() and (target / "kept").exists()
     platform.create_directory_link(tmp_path, mount.name, target)

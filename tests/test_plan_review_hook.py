@@ -2,6 +2,7 @@ import json, os, subprocess, sys
 from pathlib import Path
 
 import pytest
+from conftest import profile_env
 from windows_test_support import write_executable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,10 +40,15 @@ print(f"xreview: saved receipt {receipt}", file=sys.stderr)
 def setup(tmp_path, monkeypatch=None, fail=False):
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
-    write_executable(bindir / "xreview", STUB)
+    if sys.platform == "win32":
+        (bindir / HOOK.name).write_bytes(HOOK.read_bytes())
+        (bindir / "skills_platform.py").write_bytes((HOOK.parent / "skills_platform.py").read_bytes())
+        (bindir / "xreview").write_text(STUB, encoding="utf-8")
+    else:
+        write_executable(bindir / "xreview", STUB)
     env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "STUB_LOG": str(tmp_path / "calls.log"),
            "XDG_STATE_HOME": str(tmp_path / "state")}
-    env["HOME"] = str(tmp_path / "home")
+    env.update(profile_env(tmp_path / "home"))
     env.pop("XREVIEW_CHILD", None)
     env.pop("XREVIEW_PLAN_HOOK", None)
     if fail:
@@ -53,10 +59,16 @@ def setup(tmp_path, monkeypatch=None, fail=False):
     return env, plan
 
 
+def hook_path(env):
+    if sys.platform == "win32":
+        return Path(env["STUB_LOG"]).parent / "bin" / HOOK.name
+    return HOOK
+
+
 def call(env, plan, tool="ExitPlanMode"):
     payload = {"tool_name": tool, "tool_input": {"plan": plan.read_text(encoding="utf-8"), "planFilePath": str(plan)},
                "cwd": str(plan.parent), "session_id": "s1", "permission_mode": "plan"}
-    out = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), env=env,
+    out = subprocess.run([sys.executable, str(hook_path(env))], input=json.dumps(payload), env=env,
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)["hookSpecificOutput"] if out.stdout.strip() else None
@@ -124,7 +136,7 @@ def test_other_tools_opt_out_and_reviewer_children_are_ignored(tmp_path):
     assert call({**env, "XREVIEW_CHILD": "1"}, plan) is None
     marker = Path(env["HOME"]) / ".local/state/claude-skills/plan-review-disabled"
     marker.parent.mkdir(parents=True)
-    marker.write_text("disabled by bin/install --disable-plan-review\n")
+    marker.write_bytes(b"disabled by bin/install --disable-plan-review\n")
     assert call(env, plan) is None
     assert calls(env) == []
 
@@ -180,7 +192,7 @@ def test_locked_review_cannot_be_overwritten(tmp_path):
 def test_plan_text_without_a_file_is_reviewed_from_a_copy(tmp_path):
     env, plan = setup(tmp_path)
     payload = {"tool_name": "ExitPlanMode", "tool_input": {"plan": "# Inline plan\n"}, "session_id": "abc"}
-    out = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), env=env,
+    out = subprocess.run([sys.executable, str(hook_path(env))], input=json.dumps(payload), env=env,
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     assert json.loads(out.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert calls(env)[0]["argv"][1].endswith("-c1.md")
@@ -193,7 +205,7 @@ def test_plan_copy_goes_in_the_project_checkout_for_reviewer_context(tmp_path):
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     payload = {"tool_name": "ExitPlanMode", "tool_input": {"plan": plan.read_text(encoding="utf-8"), "planFilePath": str(plan)},
                "cwd": str(repo), "session_id": "s1"}
-    subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    subprocess.run([sys.executable, str(hook_path(env))], input=json.dumps(payload), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                    timeout=30, check=True)
     reviewed = Path(calls(env)[0]["argv"][1])
     assert reviewed.parent.resolve() == (repo / ".xreview-logs/plan-review").resolve()
@@ -347,6 +359,8 @@ def test_windows_git_timeout_blocks_with_deny_instead_of_nonzero_exit(tmp_path, 
             return subprocess.CompletedProcess(cmd, 0, stdout=str(exclude) + "\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
+    if sys.platform != "win32":
+        monkeypatch.setattr(hook.platform, "executable_words", lambda words, env=None: words, raising=False)
     monkeypatch.setattr(hook.platform, "WINDOWS", True)
     monkeypatch.setattr(hook.platform, "append_git_excludes", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(hook.platform, "private_mkdir", lambda *a, **k: None, raising=False)

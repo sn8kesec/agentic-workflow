@@ -48,10 +48,15 @@ def regular(path):
 def replace_atomic(path, text):
     regular(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    if WINDOWS and path.exists():
+        fd, name = platform.stage_settings_file(path)
+        tmp = Path(name)
+    else:
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             if not WINDOWS:
                 os.fchmod(stream.fileno(), mode)
             stream.write(text)
@@ -62,7 +67,11 @@ def replace_atomic(path, text):
 
 def with_newer_python(code, data, *args):
     for exe in ("python3.14", "python3.13", "python3.12", "python3.11"):
-        if found := shutil.which(exe):
+        try:
+            found = platform.executable_words([exe])[0] if WINDOWS else shutil.which(exe)
+        except OSError:
+            continue
+        if found:
             proc = subprocess.run([found, "-I", "-c", code, *args], input=data, capture_output=True, text=True)
             if proc.returncode:
                 detail = proc.stderr.strip().splitlines()[-1:] or ["invalid TOML"]
