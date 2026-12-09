@@ -555,7 +555,10 @@ def test_toml_fallback_spawns_once_to_strip_multiline_values(monkeypatch):
     pytest.importorskip("tomllib")
     installer = load(SL_INSTALL)
     monkeypatch.setitem(sys.modules, "tomllib", None)
-    monkeypatch.setattr(installer.shutil, "which", lambda name: sys.executable)
+    if installer.WINDOWS:
+        monkeypatch.setattr(installer.platform, "executable_words", lambda words: [sys.executable])
+    else:
+        monkeypatch.setattr(installer.shutil, "which", lambda name: sys.executable)
     run = subprocess.run
     calls = []
 

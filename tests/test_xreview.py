@@ -142,7 +142,7 @@ else:
         Path(os.environ["FAKE_DETACHED_CHILD"]).write_text(str(child.pid))
     waiter, _, target = os.environ.get("FAKE_WAIT_FOR", "").partition(":")
     if tool_name == waiter:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + float(os.environ.get("FAKE_WAIT_FOR_SECONDS", "5"))
         while f'"tool": "{target}"' not in log.read_text():
             if time.monotonic() >= deadline:
                 sys.exit(f"{target} did not start while the other reviewer was running")
@@ -262,9 +262,9 @@ sys.exit(main())
     return [sys.executable, *utf8, "-c", launcher, str(ROOT / "bin/xreview"), *args]
 
 
-def xr(*args, cwd, extra_env=None):
+def xr(*args, cwd, extra_env=None, process_timeout=20):
     return subprocess.run(xreview_argv(*args), cwd=cwd, capture_output=True,
-                          text=True, encoding="utf-8", env={**os.environ, **(extra_env or {})}, timeout=20)
+                          text=True, encoding="utf-8", env={**os.environ, **(extra_env or {})}, timeout=process_timeout)
 
 
 def saved_receipt(result):
@@ -2576,11 +2576,19 @@ def test_journal_rejects_a_link_and_keeps_existing_files(tmp_path, capsys):
 
 
 def test_fallback_reservation_is_released_for_the_running_peer(env_all):
-    result = xr("plan", str(plan(env_all)), "--author-family", "codex", "--timeout", "10", "--pass-timeout", "10",
-                cwd=env_all, extra_env={"FAKE_EXIT_CLAUDE": "1", "FAKE_WAIT_FOR": "agy:codex", "FAKE_SLEEP_AGY": "6"})
+    # The peer must run past the reservation without depending on process startup speed.
+    budget, delay, wait = ("48", "25", "16") if sys.platform == "win32" else ("10", "6", "5")
+    result = xr(
+        "plan", str(plan(env_all)), "--author-family", "codex", "--timeout", budget, "--pass-timeout", budget,
+        cwd=env_all, process_timeout=int(budget) + 10,
+        extra_env={
+            "FAKE_EXIT_CLAUDE": "1", "FAKE_WAIT_FOR": "agy:codex",
+            "FAKE_WAIT_FOR_SECONDS": wait, "FAKE_SLEEP_AGY": delay,
+        },
+    )
     assert result.returncode == 0, result.stderr + result.stdout
     receipt = load("xreview", ROOT / "bin/xreview").parse_receipt(result.stdout)
-    assert set(receipt["completed_reviewers"]) == {"agy", "codex"}
+    assert set(receipt["completed_reviewers"]) == {"agy", "codex"}, result.stderr + result.stdout
 
 
 def test_budget_keeps_local_caps_and_releases_the_reservation_to_replacements():
@@ -3159,8 +3167,9 @@ def test_replacement_ignores_the_failed_reviewers_model_override(env_all):
 
 
 def test_stalled_reviewer_leaves_time_for_a_replacement(env_all):
-    r = xr("plan", str(plan(env_all)), "--author-family", "gemini", "--timeout", "10", "--pass-timeout", "4",
-           cwd=env_all, extra_env={"FAKE_SLEEP_CODEX": "30"})
+    budget = "20" if sys.platform == "win32" else "4"
+    r = xr("plan", str(plan(env_all)), "--author-family", "gemini", "--timeout", "10", "--pass-timeout", budget,
+           cwd=env_all, process_timeout=int(budget) + 16, extra_env={"FAKE_SLEEP_CODEX": "30"})
     assert r.returncode == 0, r.stderr + r.stdout
     assert receipt_of(r)["failures"][0]["replaced_by"] == "agy" and "killed after" in progress_log(r.stderr).read_text(encoding="utf-8")
 
