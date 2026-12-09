@@ -336,6 +336,13 @@ def update_symlink(link, target, previous=None):
 
 def plan_codex_links(home):
     """Changes that make ~/.agents/skills/<name> link to each of this clone's skills."""
+    try:
+        return _plan_codex_links(home)
+    except OSError as error:
+        return [], [f"could not check the Codex skill links under {home / '.agents'}: {error}"]
+
+
+def _plan_codex_links(home):
     dest_dir = home / ".agents/skills"
     if platform.WINDOWS and platform.is_reparse(dest_dir):
         return [], [f"{dest_dir} is a reparse point; left alone"]
@@ -465,8 +472,15 @@ def write_plain_file(path, content):
         raise
 
 
-def plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", workflow_rule="", writing="", uninstall=False, enable=False):
+def plan_antigravity_plugin(home, *args, **kwargs):
     """Sync or remove ~/.gemini/config/plugins/claude-skills without touching other Antigravity plugins."""
+    try:
+        return _plan_antigravity_plugin(home, *args, **kwargs)
+    except OSError as error:
+        return [], [f"could not check the Antigravity plugin under {home / '.gemini/config'}: {error}"]
+
+
+def _plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", workflow_rule="", writing="", uninstall=False, enable=False):
     config_root = home / ".gemini/config"
     opt_out = config_root / ".claude-skills-disabled"
     plugin_dir = config_root / "plugins/claude-skills"

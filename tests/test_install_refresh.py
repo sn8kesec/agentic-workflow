@@ -2306,6 +2306,19 @@ def test_windows_launcher_replaces_only_the_managed_batch_file(inst):
     assert installer.main(["--apply"]) == 0
     assert launcher.read_bytes() == native
 
+@pytest.mark.skipif(sys.platform != "win32", reason="checks a junctioned ~/.agents on Windows")
+def test_windows_junctioned_agents_is_refused_and_install_continues(inst, capsys, tmp_path):
+    from windows_test_support import create_junction
+    installer, home = inst
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "skills").mkdir(parents=True)
+    create_junction(home / ".agents", elsewhere)
+    assert installer.main(["--apply"]) == 3
+    assert "could not check the Codex skill links" in capsys.readouterr().out
+    assert list((elsewhere / "skills").iterdir()) == []
+    assert (home / ".codex/AGENTS.md").is_file()
+
+
 def test_install_skips_invalid_utf8_codex_config(inst, capsys):
     installer, home = inst
     config = home / ".codex/config.toml"
