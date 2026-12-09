@@ -1,6 +1,6 @@
 # Agentic Workflow
 
-Agentic Workflow packages shared skills, cross-model review tools, and managed agent instructions for macOS and Linux. Skills live in `plugins/my-skills/skills/<name>/`. Each supported client gets updates through its plugin or local refresh path.
+Agentic Workflow packages shared skills, cross-model review tools, and managed agent instructions for macOS, Linux, and Windows 11. Skills live in `plugins/my-skills/skills/<name>/`. Each supported client gets updates through its plugin or local refresh path.
 
 | Surface | How it gets the skills and rules | When |
 |---|---|---|
@@ -26,7 +26,7 @@ Claude Code’s plan hook is on by default. Reviewing a plan can send its text a
 
 `xreview pr <number>` posts its report as a comment on that pull request. Pass `--no-post` to keep the report on your machine, and check who can read the pull request before posting.
 
-Clone the public repository over HTTPS, then run setup. The install clone uses `~/.claude-skills`. Setup checks the origin of any existing install clone before it changes files.
+On macOS and Linux, clone the public repository over HTTPS, then run setup. The install clone uses `~/.claude-skills`. Setup checks the origin of any existing install clone before it changes files.
 ```sh
 git clone https://github.com/sn8kesec/agentic-workflow.git ~/.claude-skills && ~/.claude-skills/bin/setup
 ```
@@ -66,12 +66,38 @@ An install that finishes with nothing skipped writes `~/.local/state/claude-skil
 
 On macOS, `bin/install --timer --apply` also runs `bin/refresh` every two minutes from launchd, so an update doesn't wait for the next session. It is off unless you ask for it. It loads a job named `com.sn8kesec.claude-skills-refresh`, and `bin/install --no-timer --apply` stops and removes it. Run `bin/install --apply` first. If Python can't start, the error is in `~/Library/Logs/claude-skills-refresh-timer.err`, and `--status` shows when that file was last written. If launchd can't start the job at all, `launchctl print gui/$UID/com.sn8kesec.claude-skills-refresh` shows its last exit code. The timer gets 12 seconds per run; sessions get 8. Rerun `bin/install --timer --apply` after an update that changes the timer's settings, such as this limit or the error file. The timer needs `gh`, and it keeps every safety check above. Rerun `--timer --apply` if you move `gh`. The installer refuses to turn the timer on while `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `OPENCODE_CONFIG_DIR`, `XDG_CONFIG_HOME` or `CLAUDE_CODE_PLUGIN_DIRS` points somewhere launchd wouldn't see. Linux (including Jail) has no timer. `--timer` and `--no-timer` do nothing else, so they can't be combined with another mode.
 
+## Native Windows setup
+
+Install Git for Windows and the standard 64-bit build of CPython 3.12 with pip. Open PowerShell as your regular user. These commands create a fresh install clone. If that path already exists, verify its origin before updating it.
+
+```powershell
+$install = Join-Path $env:USERPROFILE '.claude-skills'
+if (Test-Path -LiteralPath $install) { throw 'The install path already exists.' }
+git clone https://github.com/sn8kesec/agentic-workflow.git $install
+if ($LASTEXITCODE -ne 0) { throw 'The clone failed.' }
+$python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+& $python -X utf8 (Join-Path $install 'bin\install') --apply
+```
+
+To leave Claude Code's plan-review hook disabled on the first install, run the last command with `--disable-plan-review --apply`, then run it with `--apply`. The setting persists across refreshes.
+
+Open a new PowerShell window and run `xreview --help`. The Windows installer adds its launcher directory to your user PATH. Skill links use NTFS junctions if your account cannot create symlinks. You can refresh by running `& $python -X utf8 (Join-Path $install 'bin\refresh')` in the same window where you set those variables. Session-start refresh uses the same installer. The launchd timer is available on macOS only.
+
 ## Uninstall
 
-1. Copy any `.claude-skills-backup` files you want to keep before you start. The installer keeps one backup per settings file and replaces it at each managed edit, including the commands in step 2. Stop the optional macOS timer with `~/.claude-skills/bin/install --no-timer --apply` if you enabled it. Remove the managed `bin/refresh` SessionStart entries from Claude and Codex settings before removing any other settings, then restart those clients. Include custom config directories where you installed the hooks.
+1. Copy any `.claude-skills-backup` files you want to keep before you start. The installer keeps one backup per settings file and replaces it at each managed edit, including the commands in step 2. Stop the optional macOS timer with `~/.claude-skills/bin/install --no-timer --apply` if you enabled it. Remove the managed refresh SessionStart entries from Claude and Codex settings before removing any other settings, then restart those clients. Include custom config directories where you installed the hooks.
 2. If you pinned the clone in detached HEAD, run `git -C ~/.claude-skills switch main` first. `--uninstall-optional` requires the clone to be on `main`. Run `~/.claude-skills/bin/install --disable-plan-review --apply` and `~/.claude-skills/bin/install --uninstall-optional --apply`. Remove the managed Codex and Grok status-line entries if you used them. Remove the plugin in the account or marketplace where you installed it. For the local plugin, remove the install clone’s plugin path from `CLAUDE_CODE_PLUGIN_DIRS` in Claude settings and remove the adjacent `.claude-skills-local-plugin` marker.
-3. Remove the marked rule blocks from your agent settings and the marked PATH block from your shell files. Remove only skill and tool links that point into the install clone. Inspect `.claude-skills-backup` files before removing them, since they can hold previous user settings.
+3. Remove the marked rule blocks from your agent settings and the marked PATH block from your shell files. On Windows, remove the installer's launcher directory from your user PATH if you no longer use it. Remove only skill and tool links that point into the install clone. Remove a Windows junction itself and leave its target in place. Inspect `.claude-skills-backup` files before removing them, since they can hold previous user settings.
 4. Remove the install clone last.
+
+On Windows, run the installer commands in step 2 through the same CPython interpreter you used for setup:
+
+```powershell
+$install = Join-Path $env:USERPROFILE '.claude-skills'
+$python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+& $python -X utf8 (Join-Path $install 'bin\install') --disable-plan-review --apply
+& $python -X utf8 (Join-Path $install 'bin\install') --uninstall-optional --apply
+```
 
 
 ## Cross-review

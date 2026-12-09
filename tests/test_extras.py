@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from windows_test_support import set_profile
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTRAS = ROOT / "extras"
@@ -75,6 +76,7 @@ def test_keep_awake_follows_the_claude_code_process_however_it_was_installed(mon
     assert keep_awake.claude_process_id() == expected
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the macOS keep-awake hook")
 def test_keep_awake_on_macos_waits_on_that_process(monkeypatch, tmp_path):
     keep_awake = load(EXTRAS / "macos-hooks/keep_awake.py")
     started = []
@@ -96,12 +98,26 @@ SL_INSTALL = EXTRAS / "tui-statusline/install.py"
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
+def command_uses_vendor(command, vendor):
+    if sys.platform == "win32":
+        import base64
+        prefix = "powershell.exe -NoProfile -EncodedCommand "
+        assert command.startswith(prefix)
+        command = base64.b64decode(command[len(prefix):]).decode("utf-16-le")
+    return f"--vendor {vendor}" in command
+
+
 def plain_text(text):
     return ANSI_RE.sub("", text)
 
 
 def run_statusline(payload, *flags, **env):
-    clean_env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], **env}
+    # setup-python's Linux interpreter may need its tool-cache library directory.
+    clean_env = {key: os.environ[key] for key in ("PATH", "HOME", "LD_LIBRARY_PATH") if key in os.environ}
+    clean_env.update(env)
+    if sys.platform == "win32":
+        for name in ("SystemRoot", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+            clean_env[name] = os.environ[name]
     return subprocess.run(
         [sys.executable, str(STATUSLINE), *flags],
         input=json.dumps(payload),
@@ -325,15 +341,15 @@ def test_tui_statusline_installer_wires_all_four_vendors_and_merges_existing_cod
     assert (target / "statusline.py").is_file() and os.access(target / "terminal-statusline.sh", os.X_OK)
 
     c_data = json.loads(claude_cfg.read_text())
-    assert c_data["theme"] == "dark" and "--vendor claude" in c_data["statusLine"]["command"]
+    assert c_data["theme"] == "dark" and command_uses_vendor(c_data["statusLine"]["command"], "claude")
     a_data = json.loads(agy_cfg.read_text())
     assert a_data["statusLine"]["enabled"] is True and a_data["statusLine"]["stack_with_default"] is False
-    assert "--vendor agy" in a_data["statusLine"]["command"]
+    assert command_uses_vendor(a_data["statusLine"]["command"], "agy")
 
     g_data = tomllib.loads(grok_cfg.read_text())
     assert g_data["marketplace"]["official_marketplace_auto_installed"] is True
     assert g_data["ui"]["status_line"]["type"] == "command"
-    assert "--vendor grok" in g_data["ui"]["status_line"]["command"]
+    assert command_uses_vendor(g_data["ui"]["status_line"]["command"], "grok")
 
     codex_text = codex_cfg.read_text()
     assert codex_text.count("[tui]") == 1 and "model-name" not in codex_text
@@ -377,7 +393,7 @@ def test_statusline_preserves_toml_sibling_after_command_with_brackets(tmp_path)
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
     status_line = tomllib.loads(path.read_text())["ui"]["status_line"]
-    assert status_line["refresh_interval"] == 30 and "--vendor grok" in status_line["command"]
+    assert status_line["refresh_interval"] == 30 and command_uses_vendor(status_line["command"], "grok")
 
 
 def test_statusline_bad_config_leaves_all_selected_vendors_alone(tmp_path):
@@ -416,7 +432,7 @@ def test_statusline_rejects_config_path_that_overlaps_bundle(tmp_path):
 
 
 def test_statusline_handles_empty_claude_config_and_hardlinked_bundle(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+    set_profile(monkeypatch, tmp_path)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
     target = tmp_path / "bundle"
     target.mkdir()
@@ -428,7 +444,7 @@ def test_statusline_handles_empty_claude_config_and_hardlinked_bundle(tmp_path, 
                             cwd=tmp_path, capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
     data = json.loads(config.read_text())
-    assert data["theme"] == "dark" and "--vendor claude" in data["statusLine"]["command"]
+    assert data["theme"] == "dark" and command_uses_vendor(data["statusLine"]["command"], "claude")
     assert (target / "statusline.py").read_text() == STATUSLINE.read_text()
     assert not (tmp_path / "settings.json").exists()
 
@@ -450,6 +466,7 @@ def test_desktop_helper_examples_parse_and_keep_the_ask_first_shell_rule():
 ZSH = shutil.which("zsh")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises a POSIX shell script")
 @pytest.mark.skipif(ZSH is None, reason="needs zsh")
 def test_desktop_launchers_forward_arguments_and_keep_refresh_output_off_stdout(tmp_path):
     bin_dir, home = tmp_path / "bin", tmp_path / "home"
@@ -560,6 +577,7 @@ def test_local_notification_ignores_nonobject_or_invalid_event(payload, monkeypa
     mod.main()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the macOS keep-awake hook")
 def test_keep_awake_reuses_existing_assertion_for_same_parent(monkeypatch, tmp_path):
     keep_awake = load(EXTRAS / "macos-hooks/keep_awake.py")
     executable = tmp_path / "caffeinate"

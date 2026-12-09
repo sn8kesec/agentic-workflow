@@ -105,6 +105,7 @@ def test_non_git_project_and_invalid_paths(tmp_path):
     assert output("check-staged", tmp_path).returncode == 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_symlink_and_git_index_override_stop_preparation(repo, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()

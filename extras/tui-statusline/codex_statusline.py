@@ -1,9 +1,12 @@
 """Optional Codex footer provider using MCP over stdio."""
 
 import json
-from pathlib import PurePath
+from pathlib import Path, PurePath
 import sys
 
+if sys.platform == "win32":
+    # The Windows embeddable distribution may omit the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 from statusline import money_display, section, usage_number, usage_source
 
 
@@ -102,4 +105,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     main()
