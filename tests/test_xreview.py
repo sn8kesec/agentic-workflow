@@ -321,7 +321,9 @@ def test_reviewer_output_cannot_look_like_the_end_marker(env):
 
 def test_follow_up_carries_the_earlier_review(env):
     earlier = env / "earlier.md"
-    earlier.write_text("## Important\n1. EARLIER-FINDING-XYZ\n")
+    earlier.write_text("## Important\n1. EARLIER-FINDING-XYZ\n\n"
+                       "<!-- xreview:plan-as-reviewed:start -->\n<details><summary>Plan as reviewed</summary>\n\n"
+                       "The earlier plan.\n</details>\n<!-- xreview:plan-as-reviewed:end -->\n")
     r = xr("plan", str(plan(env)), "--previous", str(earlier), cwd=env)
     assert r.returncode == 0 and "follow-up" in r.stdout
     run = [c for c in calls(env) if c["args"][:1] == ["-p"]][0]
@@ -368,13 +370,14 @@ def test_follow_up_on_an_unchanged_plan_is_refused(env):
     assert r.returncode == 1 and "hasn't changed" in r.stderr
 
 
-def test_follow_up_without_a_saved_copy_reviews_everything_and_says_so(env):
+def test_follow_up_without_a_saved_copy_refuses_to_dispatch(env):
     earlier = env / "earlier.md"
     earlier.write_text("## Important\n1. EARLIER-FINDING-XYZ\n")
     r = xr("plan", str(plan(env)), "--previous", str(earlier), cwd=env)
-    assert r.returncode == 0 and "reviewing the whole plan" in r.stderr
-    assert "Do the thing." in stdin_of_last_review(env)["stdin"]
-    assert "review the rest as usual" in stdin_of_last_review(env)["stdin"]
+    assert r.returncode == 1 and "follow-up diff unavailable" in r.stderr
+    assert "the earlier report has no saved copy of the plan" in r.stderr
+    assert "If Pass 1 did not save a copy, this follow-up cannot run." in r.stderr
+    assert not calls(env)
 
 
 def test_plan_diff_keeps_lines_apart_without_a_final_newline(env):
@@ -405,6 +408,31 @@ def test_follow_up_on_a_diff_sends_only_commits_since_the_reviewed_head(env):
     assert "+x = 2" not in stdin and "ON-MAIN" not in stdin  # already reviewed, and the base branch's own change
 
 
+def test_branch_followup_reports_a_change_absorbed_by_the_base(env):
+    repo, g = make_repo(env)
+    g("checkout", "-qb", "feature")
+    (repo / "a.py").write_text("x = 2\n")
+    (repo / "b.py").write_text("y = 1\n")
+    g("add", ".")
+    g("commit", "-qm", "pass one")
+    first = xr("diff", "--base", "main", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    g("checkout", "-q", "main")
+    (repo / "a.py").write_text("x = 2\n")
+    g("commit", "-qam", "base absorbs change")
+    g("checkout", "-q", "feature")
+    g("merge", "-q", "--no-edit", "main")
+    (repo / "b.py").write_text("y = 3\n")
+    g("commit", "-qam", "fix b")
+
+    result = xr("diff", "--base", "main", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert result.returncode == 0, result.stderr
+    prompt = stdin_of_last_review(env)["stdin"]
+    assert "earlier diff for \"a.py\"" in prompt and "-+x = 2" in prompt
+    assert "-+y = 1\n++y = 3" in prompt and "fix b" in prompt
+
+
 def test_follow_up_from_a_subdirectory_handles_odd_file_names(env):
     repo, g = make_repo(env)
     g("checkout", "-qb", "feature")
@@ -423,6 +451,28 @@ def test_follow_up_from_a_subdirectory_handles_odd_file_names(env):
     assert "+A = FIXED" in stdin and "+P = FIXED" in stdin and "+X = FIXED" in stdin
 
 
+def test_branch_followup_reports_a_dropped_file_after_base_fast_forward(env):
+    repo, g = make_repo(env)
+    fork = g("rev-parse", "HEAD").strip()
+    g("checkout", "-qb", "feature")
+    (repo / "a.py").write_text("x = 2\n")
+    (repo / "b.py").write_text("y = 1\n")
+    g("add", ".")
+    g("commit", "-qm", "pass one")
+    first = xr("diff", "--base", "main", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    g("branch", "-f", "main", "HEAD")
+    g("checkout", "-qB", "feature", fork)
+    (repo / "a.py").write_text("x = 3\n")
+    g("commit", "-qam", "replace x and drop b")
+    followup = xr("diff", "--base", "main", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert followup.returncode == 0, followup.stderr
+    prompt = stdin_of_last_review(env)["stdin"]
+    assert "-x = 2\n+x = 3" in prompt
+    assert "diff --git a/b.py b/b.py" in prompt and "-y = 1" in prompt
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_pr_followup_uses_scoped_diff_only_with_a_confirmed_base(env, legacy):
     repo, g = make_repo(env)
@@ -438,12 +488,71 @@ def test_pr_followup_uses_scoped_diff_only_with_a_confirmed_base(env, legacy):
     (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix x")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=g("rev-parse", "main").strip())
     r = xr("pr", "7", "--no-post", "--previous", str(earlier), cwd=repo)
-    assert r.returncode == 0, r.stderr
-    stdin = stdin_of_last_review(env)["stdin"]
     if legacy:
-        assert "whole pull request" in stdin and "the earlier receipt has no pinned PR base" in r.stderr
+        assert r.returncode == 1 and "follow-up diff unavailable" in r.stderr
+        assert "the earlier receipt has no pinned PR base" in r.stderr
+        assert not calls(env)
     else:
+        assert r.returncode == 0, r.stderr
+        stdin = stdin_of_last_review(env)["stdin"]
         assert "-x = 2\n+x = 3" in stdin and "fix x" in stdin and "only what changed since then" in stdin
+
+
+def test_pr_followup_distinguishes_edits_in_identical_blocks_after_rebase(env):
+    repo, g = make_repo(env)
+    block = "    again()\n" * 4 + "    target()\n" + "    again()\n" * 4
+    first_block = "def first():\n" + block
+    second_block = "def second():\n" + block
+    (repo / "a.py").write_text(first_block + "\n" + second_block)
+    g("commit", "-qam", "two identical blocks")
+    old_base = g("rev-parse", "HEAD").strip()
+    g("commit", "--allow-empty", "-qm", "new base")
+    new_base = g("rev-parse", "HEAD").strip()
+
+    g("checkout", "-qb", "feature", old_base)
+    (repo / "a.py").write_text(first_block.replace("target()", "fix()") + "\n" + second_block)
+    g("commit", "-qam", "change first block")
+    fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=old_base)
+    first = xr("pr", "7", "--no-post", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    g("checkout", "-qB", "feature", new_base)
+    (repo / "a.py").write_text(first_block + "\n" + second_block.replace("target()", "fix()"))
+    g("commit", "-qam", "change second block")
+    fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=new_base)
+    second = xr("pr", "7", "--no-post", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert second.returncode == 0, second.stderr
+    prompt = stdin_of_last_review(env)["stdin"]
+    assert "-@@ -" in prompt and "+@@ -" in prompt
+
+
+def test_pr_followup_ignores_distant_base_changes_in_a_reviewed_file(env):
+    repo, g = make_repo(env)
+    source = "".join(f"value_{i} = {i}\n" for i in range(25))
+    (repo / "a.py").write_text(source)
+    g("commit", "-qam", "prepare source")
+    old_base = g("rev-parse", "HEAD").strip()
+
+    g("checkout", "-qb", "feature")
+    (repo / "a.py").write_text(source.replace("value_1 = 1", "value_1 = 999"))
+    g("commit", "-qam", "change early line")
+    fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=old_base)
+    first = xr("pr", "7", "--no-post", cwd=repo)
+    assert first.returncode == 0, first.stderr
+    review_count = len(calls(env))
+
+    g("checkout", "-q", "main")
+    new_source = source.replace("value_24 = 24", "value_24 = 100")
+    (repo / "a.py").write_text(new_source)
+    g("commit", "-qam", "change distant line on base")
+    new_base = g("rev-parse", "HEAD").strip()
+    g("checkout", "-qB", "feature", new_base)
+    (repo / "a.py").write_text(new_source.replace("value_1 = 1", "value_1 = 999"))
+    g("commit", "-qam", "keep early change")
+    fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=new_base)
+    followup = xr("pr", "7", "--no-post", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert followup.returncode == 1 and "covers this head" in followup.stderr
+    assert len(calls(env)) == review_count
 
 
 def test_diff_reviews_committed_branch_changes(env):
@@ -701,7 +810,7 @@ def test_base_advance_rechecks_vendor_policy_when_the_diff_is_identical(env, new
         assert result.returncode == 0, result.stderr + result.stdout
 
 
-def test_pr_followup_checks_full_diff_when_merge_base_moves(env):
+def test_pr_followup_compares_pinned_diffs_when_merge_base_moves(env):
     repo, g = make_repo(env)
     original_base = g("rev-parse", "main").strip()
     g("checkout", "-qb", "feature")
@@ -710,6 +819,7 @@ def test_pr_followup_checks_full_diff_when_merge_base_moves(env):
     new_base = g("rev-parse", "HEAD").strip()
     (repo / "a.py").write_text("x = 1\n")
     (repo / "b").write_text("first change\n")
+    (repo / "unchanged").write_text("previously reviewed addition\n")
     g("add", ".")
     g("commit", "-qm", "pass one")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=original_base)
@@ -720,8 +830,12 @@ def test_pr_followup_checks_full_diff_when_merge_base_moves(env):
     g("commit", "-qam", "pass two")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=new_base)
     second = xr("pr", "7", "--no-post", "--previous", str(receipt), cwd=repo)
-    assert second.returncode == 0 and "the PR merge base changed" in second.stderr
-    assert "the whole pull request" in stdin_of_last_review(env)["stdin"]
+    assert second.returncode == 0, second.stderr
+    prompt = stdin_of_last_review(env)["stdin"]
+    assert "a comparison of the earlier and current review diffs" in prompt
+    assert "-+first change\n++second change" in prompt
+    assert "previously reviewed addition" not in prompt
+    assert "the whole pull request" not in prompt
 
 
 def test_pr_enforces_vendor_exclusions_from_pinned_base(env):
