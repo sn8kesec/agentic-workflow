@@ -205,19 +205,17 @@ This is the single allowed FOLLOW-UP: a quick check of the author's fixes, not a
 """
 SCOPED = """only what changed since then. Do only this:
 - Under Important, list each earlier Important finding as Resolved / Not resolved, one line each, judged from
-  the changes. Then add any Important problem the changes themselves introduce.
+  the changes. Briefly scan the diff for regressions and report any new Important finding in that section.
 - Under Suggestions and Nits, cover only the changes: earlier suggestions the author took and did wrong, and
   anything the changes break.
 Don't review parts the changes don't touch, and don't raise new issues about them. Read other files only as
 context for these checks."""
-UNSCOPED = """the whole {kind}, because the changes since the earlier review couldn't be worked out ({why}).
-Under Important, first list each earlier Important finding as Resolved / Not resolved, one line each. Then
-review the rest as usual."""
-
-BASE_UPDATE_SCOPED = """the pull request's current diff for every file whose diff changed since then. Do only this:
-- Under Important, list each earlier Important finding as Resolved / Not resolved, one line each. Then review the
-  diff below in full and add any Important problem in it.
-- Under Suggestions and Nits, cover only the diff below. Read other files only as context."""
+BASE_UPDATE_SCOPED = """a comparison of the earlier and current review diffs. The outer +/- markers
+show how the review diff itself changed. Do only this:
+- Under Important, list each earlier Important finding as Resolved / Not resolved, one line each, judged from
+  the changed diff. Briefly scan for regressions and report any new Important finding in that section.
+- Under Suggestions and Nits, cover only what changed. Read unchanged files or hunks only for context.
+Do not review unchanged parts or raise new issues about them."""
 
 SNAP_START, SNAP_END = "<!-- xreview:plan-as-reviewed:start -->", "<!-- xreview:plan-as-reviewed:end -->"
 SNAP_OPEN, SNAP_CLOSE = "<details><summary>{label} as reviewed</summary>\n\n", "\n</details>\n"
@@ -705,7 +703,7 @@ def packet_for(args):
                 die("local diff is not UTF-8; obtain the exact remote base SHA")
             diff = subprocess.CompletedProcess(raw.args, 0, patch, "")
         else:
-            diff_flags = ["--no-ext-diff", "--no-textconv"] if args.pr_head else []
+            diff_flags = ["--no-ext-diff", "--no-textconv"] if args.pr_head or args.previous else []
             diff = run(["git", "diff", *diff_flags, f"{base_sha}...{head}"])
         if diff.returncode:
             die(f"git diff {base}...HEAD failed: {diff.stderr.strip()}")
@@ -827,8 +825,11 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
         if old == args.plan_text:
             die(f"the {kind} hasn't changed since the earlier review")
         lines = lambda t: (t if t.endswith("\n") else t + "\n").splitlines(keepends=True)
-        diff = difflib.unified_diff(lines(old), lines(args.plan_text), f"{kind} as reviewed", f"{kind} now")
-        return "".join(diff), None
+        diff = "".join(difflib.unified_diff(lines(old), lines(args.plan_text), f"{kind} as reviewed", f"{kind} now"))
+        if not diff:
+            action = "added" if args.plan_text.endswith("\n") else "removed"
+            diff = f"The final newline was {action}. The {kind}'s text is otherwise identical."
+        return diff, None
     m = re.search(r"\*\*Reviewed:\*\* (?:commit|PR \S+ at) ([0-9a-f]{7,40})\b", earlier_report_text)
     if not m:
         return None, "the earlier report doesn't name the commit it reviewed"
@@ -837,26 +838,35 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
         return None, f"commit {m.group(1)} isn't in this checkout (rebased or force-pushed?)"
     cur_head = pinned_head_sha or run(["git", "rev-parse", "HEAD"]).stdout.strip()
     if prev == cur_head:
-        die("nothing has been committed since the earlier review")
+        return None, "the branch head is unchanged"
     top = run(["git", "rev-parse", "--show-toplevel"]).stdout.strip()
     base_cmp = getattr(args, "base_sha", None) or args.base_ref
+    earlier_meta = parse_receipt(earlier_report_text) or {}
     if kind == "pull request":
-        earlier_meta = parse_receipt(earlier_report_text) or {}
         earlier_base = (earlier_meta.get("pr_review") or {}).get("base_sha")
         if not earlier_base:
             return None, "the earlier receipt has no pinned PR base"
-        earlier_merge_base = run(["git", "-C", top, "merge-base", earlier_base, prev]).stdout.strip()
-        current_merge_base = run(["git", "-C", top, "merge-base", base_cmp, cur_head]).stdout.strip()
-        if not earlier_merge_base or earlier_merge_base != current_merge_base:
-            return None, "the PR merge base changed or could not be confirmed"
+    else:
+        pair = reviewed_comparison(earlier_meta)
+        if not pair:
+            return None, "the earlier receipt has no pinned branch base"
+        earlier_base = pair[0]
+    if not isinstance(earlier_base, str) or not re.fullmatch(r"[0-9a-f]{40}", earlier_base):
+        return None, "the earlier receipt has no valid pinned base"
+    earlier_merge_base = run(["git", "-C", top, "merge-base", earlier_base, prev]).stdout.strip()
+    current_merge_base = run(["git", "-C", top, "merge-base", base_cmp, cur_head]).stdout.strip()
+    if not earlier_merge_base or earlier_merge_base != current_merge_base:
+        return None, "the merge base changed or could not be confirmed"
     files = set()
-    for rev in (prev, cur_head):
-        names = run(["git", "-C", top, "diff", "--name-only", "-z", f"{base_cmp}...{rev}"])
+    for base, rev in ((earlier_merge_base, prev), (current_merge_base, cur_head)):
+        names = run(["git", "-C", top, "diff", "--no-renames", "--name-only", "-z", f"{base}..{rev}"], text=False)
         if names.returncode:
-            return None, f"git couldn't list the files the branch changes ({names.stderr.strip()})"
-        files |= {f for f in names.stdout.split("\0") if f}
+            error = names.stderr.decode("utf-8", errors="replace").strip()
+            return None, f"git couldn't list the files the branch changes ({error})"
+        files.update(os.fsdecode(path) for path in names.stdout.split(b"\0") if path)
     diff = (
-        run(["git", "-C", top, "diff", prev, cur_head, "--", *(":(literal)" + f for f in sorted(files))])
+        run(["git", "-C", top, "diff", "--no-color", "--no-ext-diff", "--no-textconv", prev, cur_head, "--",
+             *(":(literal)" + path for path in sorted(files))])
         if files
         else None
     )
@@ -866,34 +876,46 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
     return f"Commits since the earlier review:\n{log}\n{diff.stdout}", None
 
 
-def file_diffs(top, base, head, exact=True):
-    """{path: digest of its part of base...head}, or None when git cannot show it. Without exact, line positions and
-    text blob ids are left out, so a base update that only moves the same change is equal."""
-    flags = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"]
+def file_diffs(top, base, head, include_patches=False):
+    """Return file patch digests, or None when Git cannot show the diff.
+
+    Keep hunk positions and binary object IDs. Omit text blob IDs and binary payloads.
+    Return patch bytes instead of digests when the caller needs their text.
+    """
+    flags = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short"]
     names = run(["git", "-C", top, "diff", "--name-only", "-z", *flags, f"{base}...{head}"], text=False)
-    patch = run(["git", "-C", top, "diff", "--binary", "--full-index", *flags, f"{base}...{head}"], text=False)
+    patch_cmd = ["git", "-C", top, "diff", "--binary", "--full-index", *flags, f"{base}...{head}"]
+    patch = run(patch_cmd, text=False)
     if names.returncode or patch.returncode:
         return None
-    paths = [name for name in names.stdout.split(b"\0") if name]
-    parts = re.split(rb"^(?=diff --git )", patch.stdout, flags=re.M)[1:] if patch.stdout else []
-    if len(paths) != len(parts):
-        return None
+    paths = [os.fsdecode(name) for name in names.stdout.split(b"\0") if name]
+
+    def sections(data):
+        return re.split(rb"^(?=diff --git )", data, flags=re.M)[1:]
+
+    parts = sections(patch.stdout)
+    per_file = [[part] for part in parts]
+    if len(paths) != len(per_file):
+        # A type change can produce a removal and an addition for the same path.
+        per_file = []
+        for path in paths:
+            result = run([*patch_cmd, "--", ":(literal)" + path], text=False)
+            path_parts = sections(result.stdout)
+            if result.returncode or not path_parts:
+                return None
+            per_file.append(path_parts)
     digests = {}
-    for path, part in zip(paths, parts):
-        if not exact and b"\nGIT binary patch\n" not in part:
-            part = re.sub(rb"^index [0-9a-f]+\.\.[0-9a-f]+", b"index", part, flags=re.M)
-            part = re.sub(rb"^@@ -\S+ \+\S+ @@.*$", b"@@", part, flags=re.M)
-        digests[path.decode("utf-8", errors="surrogateescape")] = hashlib.sha256(part).hexdigest()
+    for path, path_parts in zip(paths, per_file):
+        normalized = []
+        for part in path_parts:
+            header, binary, _ = part.partition(b"\nGIT binary patch\n")
+            if binary:
+                normalized.append(header + b"\nBinary contents omitted\n")
+            else:
+                normalized.append(re.sub(rb"^index [0-9a-f]+\.\.[0-9a-f]+", b"index", part, flags=re.M))
+        combined = b"".join(normalized)
+        digests[path] = combined if include_patches else hashlib.sha256(combined).hexdigest()
     return digests
-
-
-def compare_diffs(top, earlier, current):
-    """(earlier file diffs, current file diffs, whether the merge base is the same), each (base, head)."""
-    bases = [run(["git", "-C", top, "merge-base", *pair]) for pair in (earlier, current)]
-    if any(base.returncode or not base.stdout.strip() for base in bases):
-        return None, None, False
-    same_base = bases[0].stdout == bases[1].stdout
-    return file_diffs(top, *earlier, exact=same_base), file_diffs(top, *current, exact=same_base), same_base
 
 
 def reviewed_comparison(receipt):
@@ -906,37 +928,42 @@ def reviewed_comparison(receipt):
 
 
 def changed_file_diffs(args, receipt, head):
-    """(packet, None) with the parts of the PR diff that changed after a base update, or (None, why)."""
+    """Compare the two pinned review diffs when a direct head-to-head delta cannot be verified."""
     earlier = reviewed_comparison(receipt)
+    if not earlier or not all(isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}", oid) for oid in earlier):
+        return None, "the earlier receipt has no pinned base and head"
     top = run(["git", "rev-parse", "--show-toplevel"]).stdout.strip()
-    base = args.base_sha
-    if earlier:
+    if getattr(args, "pr_url", None):
         for commit in earlier:
             try:
                 ensure_pr_base(top, args.pr_url, commit)
-            except (RuntimeError, subprocess.TimeoutExpired):
-                break  # the comparison below is then inconclusive
-    before, current, _ = compare_diffs(top, earlier, (base, head)) if earlier else (None, None, False)
-    if earlier and current is not None and current == before:
-        die("the diff is unchanged since the last completed pass, so that pass covers this head")
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                return None, str(error)
+    before = file_diffs(top, *earlier, include_patches=True)
+    current = file_diffs(top, args.base_sha, head, include_patches=True)
     if current is None or before is None:
-        if earlier and earlier[1] == head and (receipt.get("pr_review") or {}).get("diff_digest") == getattr(args, "pr_diff_digest", None):
-            die("the last completed pass already reviewed this head")
         return None, "the diff the earlier pass reviewed could not be compared with this one"
-    changed = sorted(path for path in current.keys() | before.keys() if current.get(path) != before.get(path))
-    present = [path for path in changed if path in current]
-    diff = run(["git", "-C", top, "diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", f"{base}...{head}", "--",
-                *(":(literal)" + path for path in present)]) if present else None
-    if diff is not None and (diff.returncode or not diff.stdout.strip()):
-        return None, "git could not produce the changed part of the diff"
-    def shown(paths):
-        return "\n".join(path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace") for path in paths)
+    if current == before:
+        die("the diff is unchanged since the last completed pass, so that pass covers this head")
 
-    gone = [path for path in changed if path not in current]
-    listing = "Files whose diff changed since the last completed pass:\n" + shown(changed)
-    if gone:
-        listing += "\n\nNo longer changed by this work (check that the revert is intended):\n" + shown(gone)
-    return listing + "\n\n" + (diff.stdout if diff is not None else ""), None
+    log = run(["git", "-C", top, "log", "--format=%h %s", head, "--not", earlier[1], args.base_sha])
+    changes = [f"Commits since the earlier review:\n{log.stdout}\n"] if not log.returncode and log.stdout else []
+    for path in sorted(current.keys() | before.keys()):
+        old_patch = before.get(path, b"")
+        new_patch = current.get(path, b"")
+        if old_patch != new_patch:
+            try:
+                old_text, new_text = old_patch.decode("utf-8"), new_patch.decode("utf-8")
+            except UnicodeDecodeError:
+                # Keep literal backslashes distinguishable from escaped bytes.
+                old_text = old_patch.replace(b"\\", b"\\\\").decode("utf-8", errors="backslashreplace")
+                new_text = new_patch.replace(b"\\", b"\\\\").decode("utf-8", errors="backslashreplace")
+            name = json.dumps(path)
+            changes.extend(difflib.unified_diff(
+                io.StringIO(old_text, newline="\n").readlines(), io.StringIO(new_text, newline="\n").readlines(),
+                f"earlier diff for {name}", f"current diff for {name}"
+            ))
+    return "".join(changes), None
 
 
 def sanitized_snapshot_path(path):
@@ -2585,13 +2612,13 @@ def post_diff_pass(argv):
             vendor for reviewer in receipt.get("completed_reviewers") or []
             if (vendor := excluded_model_vendor(reviewer, infer_model_family(models.get(reviewer), reviewer), exclusions))
         })
-        before, now, same_base = compare_diffs(str(repo), earlier, (args.pr_base, head))
+        before = file_diffs(str(repo), *earlier)
+        now = file_diffs(str(repo), args.pr_base, head)
         covers = before is not None and before == now
         if covers and earlier[1] == head:
             statement = f"This pass reviewed {head[:12]}, the PR's current head."
         elif covers:
-            statement = f"This pass reviewed {earlier[1][:12]}. Its diff equals the PR's diff at {head[:12]}" + (
-                "." if same_base else ", apart from line positions after a base update.")
+            statement = f"This pass reviewed {earlier[1][:12]}. Its diff equals the PR's diff at {head[:12]}."
         else:
             statement = (f"This pass reviewed {earlier[1][:12]} and does not cover the PR's current head {head[:12]}: "
                          + ("the diffs differ." if before is not None and now is not None else "the diffs could not be compared."))
@@ -3513,24 +3540,32 @@ def review(args):
 
         shown, plan_extra = kind, ", and what is missing" if kind in PLAN_MODES else ""
         scope = None
-        baseline_nonce = None
-        if is_followup:
-            base_rec = parse_receipt(baseline_report_text)
-            baseline_nonce = base_rec.get("nonce") if base_rec else None
+        base_rec = parse_receipt(baseline_report_text) if is_followup else None
+        baseline_nonce = base_rec.get("nonce") if base_rec else None
+        if is_followup and resolved:
             same_head = kind == "pull request" and (reviewed_comparison(base_rec or {}) or (None, None))[1] == pinned_head_sha
-            if same_head:
-                delta, why = changed_file_diffs(args, base_rec or {}, pinned_head_sha)
-            else:
-                delta, why = changes_since(args, kind, baseline_report_text, pinned_head_sha=pinned_head_sha)
-            if delta:
-                shown, packet = f"changes to the {kind} since the earlier review", delta
-                scope = BASE_UPDATE_SCOPED if same_head else SCOPED
-            else:
-                scope = UNSCOPED.format(kind=kind, why=why)
-                if not args.retry_failed:
-                    print(f"xreview: note: reviewing the whole {kind}: {why}", file=sys.stderr)
+            delta, why = (None, "the PR head is unchanged") if same_head else changes_since(
+                args, kind, baseline_report_text, pinned_head_sha=pinned_head_sha
+            )
+            scope = SCOPED
+            if delta is None and kind not in PLAN_MODES:
+                recovered, recovery_error = changed_file_diffs(args, base_rec or {}, pinned_head_sha)
+                if recovered is None:
+                    earlier_digest = ((base_rec or {}).get("pr_review") or {}).get("diff_digest")
+                    if same_head and earlier_digest and earlier_digest == args.pr_diff_digest:
+                        die("the last completed pass already reviewed this head and diff")
+                    why = f"{why}; {recovery_error}"
+                else:
+                    delta, scope = recovered, BASE_UPDATE_SCOPED
+            if delta is None:
+                recovery = (f"Use a Pass-1 receipt containing the saved {kind}. "
+                            "If Pass 1 did not save a copy, this follow-up cannot run."
+                            if kind in PLAN_MODES else
+                            "Use the original Pass-1 receipt and fetch the commits it reviewed, then retry.")
+                die(f"follow-up diff unavailable: {why}. {recovery}")
+            shown, packet = f"changes to the {kind} since the earlier review", delta
 
-        if len(packet) > MAX_PACKET:
+        if resolved and len(packet) > MAX_PACKET:
             die(f"{shown} is {len(packet)} characters (limit {MAX_PACKET}); split it into smaller pieces")
 
         if author_family:
@@ -3597,7 +3632,7 @@ def review(args):
             elif effort_override is not None and effort_override not in REVIEW_EFFORTS:
                 effort_override = "unrecognized"
             return {"input_bytes": sizes, "cli_version": cli_versions.get(rname), "replaces": replaces,
-                    "scope": ("scoped_followup" if scope in (SCOPED, BASE_UPDATE_SCOPED) else "full_followup") if is_followup else "pass1",
+                    "scope": "scoped_followup" if is_followup else "pass1",
                     "pass_elapsed": round(time.monotonic() - (active_pass.deadline - args.pass_timeout), 3),
                     "explicit_effort": effort_override,
                     "retry": bool(args.retry_failed), "fallback_eligible": fallback_eligible, "snapshot_id": snapshot_id,
