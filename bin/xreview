@@ -838,7 +838,7 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
         return None, f"commit {m.group(1)} isn't in this checkout (rebased or force-pushed?)"
     cur_head = pinned_head_sha or run(["git", "rev-parse", "HEAD"]).stdout.strip()
     if prev == cur_head:
-        die("nothing has been committed since the earlier review")
+        return None, "the branch head is unchanged"
     top = run(["git", "rev-parse", "--show-toplevel"]).stdout.strip()
     base_cmp = getattr(args, "base_sha", None) or args.base_ref
     earlier_meta = parse_receipt(earlier_report_text) or {}
@@ -859,7 +859,7 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
         return None, "the merge base changed or could not be confirmed"
     files = set()
     for base, rev in ((earlier_merge_base, prev), (current_merge_base, cur_head)):
-        names = run(["git", "-C", top, "diff", "--name-only", "-z", f"{base}..{rev}"])
+        names = run(["git", "-C", top, "diff", "--no-renames", "--name-only", "-z", f"{base}..{rev}"])
         if names.returncode:
             return None, f"git couldn't list the files the branch changes ({names.stderr.strip()})"
         files |= {f for f in names.stdout.split("\0") if f}
@@ -877,7 +877,7 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
 def file_diffs(top, base, head, exact=True, include_patches=False):
     """{path: digest of its part of base...head}, or None when git cannot show it. Without exact, line positions and
     text blob ids are left out, so a base update that only moves the same change is equal.
-    Return patch bytes instead of digests when the caller needs to compare their text."""
+    Return patch bytes instead of digests when the caller needs their text, with binary payloads omitted."""
     flags = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"]
     names = run(["git", "-C", top, "diff", "--name-only", "-z", *flags, f"{base}...{head}"], text=False)
     patch = run(["git", "-C", top, "diff", "--binary", "--full-index", *flags, f"{base}...{head}"], text=False)
@@ -889,7 +889,11 @@ def file_diffs(top, base, head, exact=True, include_patches=False):
         return None
     digests = {}
     for path, part in zip(paths, parts):
-        if (include_patches or not exact) and b"\nGIT binary patch\n" not in part:
+        header, binary, _ = part.partition(b"\nGIT binary patch\n")
+        if binary:
+            if include_patches:
+                part = header + b"\nBinary contents omitted\n"
+        elif include_patches or not exact:
             part = re.sub(rb"^index [0-9a-f]+\.\.[0-9a-f]+", b"index", part, flags=re.M)
             if not exact:
                 part = re.sub(rb"^@@ -\S+ \+\S+ @@.*$", b"@@", part, flags=re.M)
@@ -934,18 +938,22 @@ def changed_file_diffs(args, receipt, head):
     if current == before:
         die("the diff is unchanged since the last completed pass, so that pass covers this head")
 
-    def lines(patch):
-        return patch.decode("utf-8", errors="backslashreplace").splitlines(keepends=True)
-
     log = run(["git", "-C", top, "log", "--format=%h %s", head, "--not", earlier[1], args.base_sha])
     changes = [f"Commits since the earlier review:\n{log.stdout}\n"] if not log.returncode and log.stdout else []
     for path in sorted(current.keys() | before.keys()):
         old_patch = before.get(path, b"")
         new_patch = current.get(path, b"")
         if old_patch != new_patch:
+            try:
+                old_text, new_text = old_patch.decode("utf-8"), new_patch.decode("utf-8")
+            except UnicodeDecodeError:
+                # Keep literal backslashes distinguishable from escaped bytes.
+                old_text = old_patch.replace(b"\\", b"\\\\").decode("utf-8", errors="backslashreplace")
+                new_text = new_patch.replace(b"\\", b"\\\\").decode("utf-8", errors="backslashreplace")
             name = json.dumps(path)
             changes.extend(difflib.unified_diff(
-                lines(old_patch), lines(new_patch), f"earlier diff for {name}", f"current diff for {name}"
+                io.StringIO(old_text, newline="\n").readlines(), io.StringIO(new_text, newline="\n").readlines(),
+                f"earlier diff for {name}", f"current diff for {name}"
             ))
     return "".join(changes), None
 

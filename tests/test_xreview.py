@@ -2,6 +2,7 @@
 import threading
 import hashlib, importlib.machinery, importlib.util, json, os, pty, re, shlex, signal, subprocess, sys, time
 from pathlib import Path
+from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -471,6 +472,80 @@ def test_branch_followup_reports_a_dropped_file_after_base_fast_forward(env):
     prompt = stdin_of_last_review(env)["stdin"]
     assert "-x = 2\n+x = 3" in prompt
     assert "diff --git a/b.py b/b.py" in prompt and "-y = 1" in prompt
+
+
+def test_branch_followup_reports_both_paths_when_a_rename_is_undone(env):
+    repo, g = make_repo(env)
+    (repo / "old.py").write_text("y = 1\n")
+    g("add", "old.py")
+    g("commit", "-qm", "add old file")
+    g("checkout", "-qb", "feature")
+    g("mv", "old.py", "new.py")
+    g("commit", "-qm", "rename file")
+    first = xr("diff", "--base", "main", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    g("mv", "new.py", "old.py")
+    (repo / "a.py").write_text("x = 2\n")
+    g("commit", "-qam", "undo rename and change x")
+    followup = xr("diff", "--base", "main", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert followup.returncode == 0, followup.stderr
+    prompt = stdin_of_last_review(env)["stdin"]
+    assert "diff --git a/new.py b/old.py" in prompt
+    assert "+x = 2" in prompt
+
+
+def test_branch_followup_compares_changes_when_only_the_base_moves(env):
+    repo, g = make_repo(env)
+    g("checkout", "-qb", "feature")
+    (repo / "a.py").write_text("x = 2\n")
+    g("commit", "-qam", "change x")
+    absorbed = g("rev-parse", "HEAD").strip()
+    (repo / "b.py").write_text("y = 1\n")
+    g("add", "b.py")
+    g("commit", "-qm", "add y")
+    first = xr("diff", "--base", "main", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    g("branch", "-f", "main", absorbed)
+    followup = xr("diff", "--base", "main", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert followup.returncode == 0, followup.stderr
+    prompt = stdin_of_last_review(env)["stdin"]
+    assert 'earlier diff for "a.py"' in prompt and "-+x = 2" in prompt
+    assert 'earlier diff for "b.py"' not in prompt
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_recovered_followup_preserves_distinct_byte_changes(env, monkeypatch, binary):
+    repo, g = make_repo(env)
+    base = g("rev-parse", "HEAD").strip()
+    g("checkout", "-qb", "feature")
+    file = repo / "data"
+    file.write_bytes(b"\x00old" if binary else b"first\fbefore \xff\n")
+    g("add", "data")
+    g("commit", "-qm", "add data")
+    old_head = g("rev-parse", "HEAD").strip()
+    g("checkout", "-q", "main")
+    g("commit", "--allow-empty", "-qm", "advance base")
+    new_base = g("rev-parse", "HEAD").strip()
+    g("checkout", "-q", "feature")
+    g("rebase", "main")
+    file.write_bytes(b"\x00new" if binary else b"first\fbefore \\xff\n")
+    g("commit", "-qam", "change data")
+    new_head = g("rev-parse", "HEAD").strip()
+
+    monkeypatch.chdir(repo)
+    module = load("xreview", ROOT / "bin/xreview")
+    args = SimpleNamespace(base_sha=new_base)
+    packet, error = module.changed_file_diffs(args, {"snapshot_id": f"git:{old_head}:mb:{base}"}, new_head)
+    assert error is None
+    assert 'earlier diff for "data"' in packet
+    if binary:
+        assert "-index " in packet and "+index " in packet
+        assert "Binary contents omitted" in packet and "GIT binary patch" not in packet
+    else:
+        assert "-+first\fbefore \\xff\n" in packet
+        assert "++first\fbefore \\\\xff\n" in packet
 
 
 @pytest.mark.parametrize("legacy", [False, True])
