@@ -865,7 +865,7 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
             return None, f"git couldn't list the files the branch changes ({error})"
         files.update(os.fsdecode(path) for path in names.stdout.split(b"\0") if path)
     diff = (
-        run(["git", "-C", top, "diff", "--no-ext-diff", "--no-textconv", prev, cur_head, "--",
+        run(["git", "-C", top, "diff", "--no-color", "--no-ext-diff", "--no-textconv", prev, cur_head, "--",
              *(":(literal)" + path for path in sorted(files))])
         if files
         else None
@@ -882,23 +882,39 @@ def file_diffs(top, base, head, include_patches=False):
     Keep hunk positions and binary object IDs. Omit text blob IDs and binary payloads.
     Return patch bytes instead of digests when the caller needs their text.
     """
-    flags = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"]
+    flags = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short"]
     names = run(["git", "-C", top, "diff", "--name-only", "-z", *flags, f"{base}...{head}"], text=False)
-    patch = run(["git", "-C", top, "diff", "--binary", "--full-index", *flags, f"{base}...{head}"], text=False)
+    patch_cmd = ["git", "-C", top, "diff", "--binary", "--full-index", *flags, f"{base}...{head}"]
+    patch = run(patch_cmd, text=False)
     if names.returncode or patch.returncode:
         return None
-    paths = [name for name in names.stdout.split(b"\0") if name]
-    parts = re.split(rb"^(?=diff --git )", patch.stdout, flags=re.M)[1:] if patch.stdout else []
-    if len(paths) != len(parts):
-        return None
+    paths = [os.fsdecode(name) for name in names.stdout.split(b"\0") if name]
+
+    def sections(data):
+        return re.split(rb"^(?=diff --git )", data, flags=re.M)[1:]
+
+    parts = sections(patch.stdout)
+    per_file = [[part] for part in parts]
+    if len(paths) != len(per_file):
+        # A type change can produce a removal and an addition for the same path.
+        per_file = []
+        for path in paths:
+            result = run([*patch_cmd, "--", ":(literal)" + path], text=False)
+            path_parts = sections(result.stdout)
+            if result.returncode or not path_parts:
+                return None
+            per_file.append(path_parts)
     digests = {}
-    for path, part in zip(paths, parts):
-        header, binary, _ = part.partition(b"\nGIT binary patch\n")
-        if binary:
-            part = header + b"\nBinary contents omitted\n"
-        else:
-            part = re.sub(rb"^index [0-9a-f]+\.\.[0-9a-f]+", b"index", part, flags=re.M)
-        digests[path.decode("utf-8", errors="surrogateescape")] = part if include_patches else hashlib.sha256(part).hexdigest()
+    for path, path_parts in zip(paths, per_file):
+        normalized = []
+        for part in path_parts:
+            header, binary, _ = part.partition(b"\nGIT binary patch\n")
+            if binary:
+                normalized.append(header + b"\nBinary contents omitted\n")
+            else:
+                normalized.append(re.sub(rb"^index [0-9a-f]+\.\.[0-9a-f]+", b"index", part, flags=re.M))
+        combined = b"".join(normalized)
+        digests[path] = combined if include_patches else hashlib.sha256(combined).hexdigest()
     return digests
 
 
@@ -3524,10 +3540,9 @@ def review(args):
 
         shown, plan_extra = kind, ", and what is missing" if kind in PLAN_MODES else ""
         scope = None
-        baseline_nonce = None
-        if is_followup:
-            base_rec = parse_receipt(baseline_report_text)
-            baseline_nonce = base_rec.get("nonce") if base_rec else None
+        base_rec = parse_receipt(baseline_report_text) if is_followup else None
+        baseline_nonce = base_rec.get("nonce") if base_rec else None
+        if is_followup and resolved:
             same_head = kind == "pull request" and (reviewed_comparison(base_rec or {}) or (None, None))[1] == pinned_head_sha
             delta, why = (None, "the PR head is unchanged") if same_head else changes_since(
                 args, kind, baseline_report_text, pinned_head_sha=pinned_head_sha
@@ -3550,7 +3565,7 @@ def review(args):
                 die(f"follow-up diff unavailable: {why}. {recovery}")
             shown, packet = f"changes to the {kind} since the earlier review", delta
 
-        if len(packet) > MAX_PACKET:
+        if resolved and len(packet) > MAX_PACKET:
             die(f"{shown} is {len(packet)} characters (limit {MAX_PACKET}); split it into smaller pieces")
 
         if author_family:

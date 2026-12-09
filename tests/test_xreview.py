@@ -589,6 +589,31 @@ def test_recovered_followup_preserves_distinct_byte_changes(env, monkeypatch, bi
         assert "++first\fbefore \\\\xff\n" in packet
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="The fixture requires symlink privileges")
+def test_recovered_followup_includes_both_halves_of_a_type_change(env):
+    repo, g = make_repo(env)
+    g("checkout", "-qb", "feature")
+    (repo / "a.py").write_text("x = 2\n")
+    g("commit", "-qam", "pass one")
+    first = xr("diff", "--base", "main", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    g("checkout", "-q", "main")
+    g("commit", "--allow-empty", "-qm", "advance base")
+    g("checkout", "-q", "feature")
+    g("rebase", "main")
+    file = repo / "a.py"
+    file.unlink()
+    file.symlink_to("target.py")
+    g("add", "a.py")
+    g("commit", "-qm", "replace file with link")
+    followup = xr("diff", "--base", "main", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert followup.returncode == 0, followup.stderr
+    packet = stdin_of_last_review(env)["stdin"]
+    assert "+deleted file mode 100644" in packet
+    assert "+new file mode 120000" in packet and "++target.py" in packet
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_pr_followup_uses_scoped_diff_only_with_a_confirmed_base(env, legacy):
     repo, g = make_repo(env)
@@ -1869,6 +1894,36 @@ def test_unverified_pr_retry_command_finishes_the_review(env):
     assert r.returncode == 2
     again = xr(*shlex.split(next_step(r.stderr).splitlines()[1])[1:], cwd=repo)
     assert again.returncode == 0, again.stderr
+
+
+def test_followup_validation_only_retry_does_not_rebuild_the_delta(env, monkeypatch, capsys):
+    repo, g = make_repo(env)
+    g("checkout", "-qb", "feature")
+    (repo / "a.py").write_text("x = 2\n")
+    g("commit", "-qam", "pass one")
+    fake_gh(env, head=g("rev-parse", "HEAD").strip())
+    first = xr("pr", "7", "--no-post", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    (repo / "a.py").write_text("x = 3\n")
+    g("commit", "-qam", "follow-up")
+    fake_gh(env, head=g("rev-parse", "HEAD").strip())
+    attempt = xr("pr", "7", "--no-post", "--pass-timeout", "4", "--previous", str(saved_receipt(first)),
+                 cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
+    assert attempt.returncode == 2, attempt.stderr
+    module = load_xreview_with_fake_env(monkeypatch)
+    assert module.parse_receipt(attempt.stdout)["validation_pending"]
+    reviewer_count = len(calls(env))
+
+    def diff_is_unavailable(*args, **kwargs):
+        return None, "the older comparison is unavailable"
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(module, "changes_since", diff_is_unavailable)
+    monkeypatch.setattr(module, "changed_file_diffs", diff_is_unavailable)
+    result = module.main(["pr", "7", "--no-post", "--retry-failed", str(saved_receipt(attempt))])
+    assert result == 0, capsys.readouterr().err
+    assert len(calls(env)) == reviewer_count
 
 
 def test_policy_change_after_pass1_prints_a_command_that_is_accepted(env_all):
