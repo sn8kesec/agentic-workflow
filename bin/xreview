@@ -703,7 +703,7 @@ def packet_for(args):
                 die("local diff is not UTF-8; obtain the exact remote base SHA")
             diff = subprocess.CompletedProcess(raw.args, 0, patch, "")
         else:
-            diff_flags = ["--no-ext-diff", "--no-textconv"] if args.pr_head else []
+            diff_flags = ["--no-ext-diff", "--no-textconv"] if args.pr_head or args.previous else []
             diff = run(["git", "diff", *diff_flags, f"{base_sha}...{head}"])
         if diff.returncode:
             die(f"git diff {base}...HEAD failed: {diff.stderr.strip()}")
@@ -859,12 +859,14 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
         return None, "the merge base changed or could not be confirmed"
     files = set()
     for base, rev in ((earlier_merge_base, prev), (current_merge_base, cur_head)):
-        names = run(["git", "-C", top, "diff", "--no-renames", "--name-only", "-z", f"{base}..{rev}"])
+        names = run(["git", "-C", top, "diff", "--no-renames", "--name-only", "-z", f"{base}..{rev}"], text=False)
         if names.returncode:
-            return None, f"git couldn't list the files the branch changes ({names.stderr.strip()})"
-        files |= {f for f in names.stdout.split("\0") if f}
+            error = names.stderr.decode("utf-8", errors="replace").strip()
+            return None, f"git couldn't list the files the branch changes ({error})"
+        files.update(os.fsdecode(path) for path in names.stdout.split(b"\0") if path)
     diff = (
-        run(["git", "-C", top, "diff", prev, cur_head, "--", *(":(literal)" + f for f in sorted(files))])
+        run(["git", "-C", top, "diff", "--no-ext-diff", "--no-textconv", prev, cur_head, "--",
+             *(":(literal)" + path for path in sorted(files))])
         if files
         else None
     )
@@ -874,10 +876,12 @@ def changes_since(args, kind, earlier_report_text, pinned_head_sha=None):
     return f"Commits since the earlier review:\n{log}\n{diff.stdout}", None
 
 
-def file_diffs(top, base, head, exact=True, include_patches=False):
-    """{path: digest of its part of base...head}, or None when git cannot show it. Without exact, line positions and
-    text blob ids are left out, so a base update that only moves the same change is equal.
-    Return patch bytes instead of digests when the caller needs their text, with binary payloads omitted."""
+def file_diffs(top, base, head, include_patches=False):
+    """Return file patch digests, or None when Git cannot show the diff.
+
+    Keep hunk positions and binary object IDs. Omit text blob IDs and binary payloads.
+    Return patch bytes instead of digests when the caller needs their text.
+    """
     flags = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"]
     names = run(["git", "-C", top, "diff", "--name-only", "-z", *flags, f"{base}...{head}"], text=False)
     patch = run(["git", "-C", top, "diff", "--binary", "--full-index", *flags, f"{base}...{head}"], text=False)
@@ -891,23 +895,11 @@ def file_diffs(top, base, head, exact=True, include_patches=False):
     for path, part in zip(paths, parts):
         header, binary, _ = part.partition(b"\nGIT binary patch\n")
         if binary:
-            if include_patches:
-                part = header + b"\nBinary contents omitted\n"
-        elif include_patches or not exact:
+            part = header + b"\nBinary contents omitted\n"
+        else:
             part = re.sub(rb"^index [0-9a-f]+\.\.[0-9a-f]+", b"index", part, flags=re.M)
-            if not exact:
-                part = re.sub(rb"^@@ -\S+ \+\S+ @@.*$", b"@@", part, flags=re.M)
         digests[path.decode("utf-8", errors="surrogateescape")] = part if include_patches else hashlib.sha256(part).hexdigest()
     return digests
-
-
-def compare_diffs(top, earlier, current):
-    """(earlier file diffs, current file diffs, whether the merge base is the same), each (base, head)."""
-    bases = [run(["git", "-C", top, "merge-base", *pair]) for pair in (earlier, current)]
-    if any(base.returncode or not base.stdout.strip() for base in bases):
-        return None, None, False
-    same_base = bases[0].stdout == bases[1].stdout
-    return file_diffs(top, *earlier, exact=same_base), file_diffs(top, *current, exact=same_base), same_base
 
 
 def reviewed_comparison(receipt):
@@ -2604,13 +2596,13 @@ def post_diff_pass(argv):
             vendor for reviewer in receipt.get("completed_reviewers") or []
             if (vendor := excluded_model_vendor(reviewer, infer_model_family(models.get(reviewer), reviewer), exclusions))
         })
-        before, now, same_base = compare_diffs(str(repo), earlier, (args.pr_base, head))
+        before = file_diffs(str(repo), *earlier)
+        now = file_diffs(str(repo), args.pr_base, head)
         covers = before is not None and before == now
         if covers and earlier[1] == head:
             statement = f"This pass reviewed {head[:12]}, the PR's current head."
         elif covers:
-            statement = f"This pass reviewed {earlier[1][:12]}. Its diff equals the PR's diff at {head[:12]}" + (
-                "." if same_base else ", apart from line positions after a base update.")
+            statement = f"This pass reviewed {earlier[1][:12]}. Its diff equals the PR's diff at {head[:12]}."
         else:
             statement = (f"This pass reviewed {earlier[1][:12]} and does not cover the PR's current head {head[:12]}: "
                          + ("the diffs differ." if before is not None and now is not None else "the diffs could not be compared."))

@@ -474,6 +474,47 @@ def test_branch_followup_reports_a_dropped_file_after_base_fast_forward(env):
     assert "diff --git a/b.py b/b.py" in prompt and "-y = 1" in prompt
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows disallows carriage returns in filenames")
+def test_branch_followup_preserves_carriage_returns_in_paths(env):
+    repo, g = make_repo(env)
+    g("checkout", "-qb", "feature")
+    unusual = repo / "line\rbreak.txt"
+    unusual.write_text("before\n")
+    (repo / "a.py").write_text("x = 2\n")
+    g("add", ".")
+    g("commit", "-qm", "pass one")
+    first = xr("diff", "--base", "main", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    unusual.write_text("after\n")
+    (repo / "a.py").write_text("x = 3\n")
+    g("commit", "-qam", "edit both files")
+    followup = xr("diff", "--base", "main", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert followup.returncode == 0, followup.stderr
+    prompt = stdin_of_last_review(env)["stdin"]
+    assert r"line\rbreak.txt" in prompt and "-before\n+after" in prompt
+    assert "-x = 2\n+x = 3" in prompt
+
+
+def test_branch_followup_ignores_local_textconv(env):
+    repo, g = make_repo(env)
+    (repo / ".gitattributes").write_text("a.py diff=empty\n")
+    g("add", ".gitattributes")
+    g("commit", "-qm", "configure diff attribute")
+    g("checkout", "-qb", "feature")
+    (repo / "a.py").write_text("x = 2\n")
+    g("commit", "-qam", "pass one")
+    first = xr("diff", "--base", "main", cwd=repo)
+    assert first.returncode == 0, first.stderr
+
+    g("config", "diff.empty.textconv", "true")
+    (repo / "a.py").write_text("x = 3\n")
+    g("commit", "-qam", "edit x")
+    followup = xr("diff", "--base", "main", "--previous", str(saved_receipt(first)), cwd=repo)
+    assert followup.returncode == 0, followup.stderr
+    assert "-x = 2\n+x = 3" in stdin_of_last_review(env)["stdin"]
+
+
 def test_branch_followup_reports_both_paths_when_a_rename_is_undone(env):
     repo, g = make_repo(env)
     (repo / "old.py").write_text("y = 1\n")
@@ -3268,21 +3309,26 @@ def test_post_timeout_reports_an_unconfirmed_comment(env):
     assert module.main(["post", str(receipt), "7"]) == 3
 
 
-def test_moving_an_edit_between_identical_blocks_is_a_change(env):
+def test_post_cannot_cover_an_edit_moved_between_identical_blocks(env):
     repo, g = make_repo(env)
     block = "def same():\n    a = 1\n    b = 2\n    c = 3\n    return a\n\n\n"
     (repo / "blocks.py").write_text(block * 6)
     g("add", "."); g("commit", "-qm", "blocks")
-    base = g("rev-parse", "HEAD").strip()
     g("checkout", "-qb", "feature")
     lines = block * 6
     (repo / "blocks.py").write_text(lines.replace("b = 2", "b = 9", 2).replace("b = 9", "b = 2", 1)); g("commit", "-qam", "second")
-    first = g("rev-parse", "HEAD").strip()
+    result = xr("diff", "--base", "main", cwd=repo)
+    assert result.returncode == 0, result.stderr
+
+    g("checkout", "-q", "main")
+    g("commit", "--allow-empty", "-qm", "advance base")
+    new_base = g("rev-parse", "HEAD").strip()
+    g("checkout", "-qB", "feature", new_base)
     (repo / "blocks.py").write_text(lines.replace("b = 2", "b = 9", 4).replace("b = 9", "b = 2", 3)); g("commit", "-qam", "fourth")
-    second = g("rev-parse", "HEAD").strip()
-    module = load("xreview", ROOT / "bin/xreview")
-    before, after, same_base = module.compare_diffs(str(repo), (base, first), (base, second))
-    assert same_base and before != after
+    fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=new_base)
+    posted = xr("post", str(saved_receipt(result)), "7", cwd=repo)
+    assert posted.returncode == 0, posted.stderr
+    assert "does not cover the PR's current head" in (env / "posted-comment.md").read_text()
 
 
 def test_post_of_an_older_pass_is_refused_the_second_time(env):
