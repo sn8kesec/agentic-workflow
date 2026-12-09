@@ -374,9 +374,6 @@ else:
         path = Path(path)
         if not path.is_absolute():
             raise OSError(f"expected an absolute Windows directory: {path}")
-        # Resolve profile or project aliases in ancestors while checking the leaf.
-        if path.name:
-            path = path.parent.resolve() / path.name
         root = path.anchor
         if root.startswith("\\\\?\\") and re.fullmatch(r"[a-zA-Z]:\\", root[4:]):
             path = Path(str(path)[4:])

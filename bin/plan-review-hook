@@ -177,7 +177,10 @@ def resolved_base(path):
 def state_directory():
     base = Path(os.environ.get("XDG_STATE_HOME", ""))
     if not base.is_absolute():
-        base = Path.home() / ".local/state"
+        home = Path.home()
+        if platform.WINDOWS:
+            return resolved_base(home) / ".local/state/claude-skills/plan-review"
+        base = home / ".local/state"
     return resolved_base(base) / "claude-skills/plan-review"
 
 

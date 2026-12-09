@@ -285,7 +285,9 @@ def test_junction_fallback_stale_target_and_safe_removal(platform, tmp_path, mon
     assert (mount / "kept").read_bytes() == b"untouched"
     with pytest.raises(OSError, match="changed while installing"):
         platform.remove_link(mount, tmp_path / "other")
-    private = mount / "private"
+    with pytest.raises(OSError):
+        platform.private_mkdir(mount / "private")
+    private = target / "private"
     platform.private_mkdir(private)
     with platform.open_directory(private, private=True, write=True) as directory:
         with platform.staging_file(directory, "record", mode="w") as stream:

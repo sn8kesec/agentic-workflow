@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 from conftest import profile_env
-from windows_test_support import write_executable
+from windows_test_support import create_junction, write_executable
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "bin/plan-review-hook"
@@ -260,8 +260,10 @@ def test_a_cycle_from_before_copies_starts_over_and_copies_are_named_for_the_ign
     assert second.name.endswith("-c2.md")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
-@pytest.mark.parametrize("blocked", ["file", "parent", "ancestor", "hardlink"])
+@pytest.mark.parametrize("blocked", [
+    pytest.param("file", marks=pytest.mark.skipif(sys.platform == "win32", reason="requires file symlinks")),
+    "parent", "ancestor", "hardlink",
+])
 def test_refuses_to_write_through_unsafe_plan_copy_paths(tmp_path, blocked):
     env, plan = setup(tmp_path)
     subprocess.run(["git", "init", "-q", str(plan.parent)], check=True)
@@ -279,7 +281,10 @@ def test_refuses_to_write_through_unsafe_plan_copy_paths(tmp_path, blocked):
         outside = tmp_path / "outside"
         directory.rename(outside)
         (outside / copy.relative_to(directory)).write_text("keep this too", encoding="utf-8")
-        directory.symlink_to(outside, target_is_directory=True)
+        if sys.platform == "win32":
+            create_junction(directory, outside)
+        else:
+            directory.symlink_to(outside, target_is_directory=True)
     plan.write_text("# Revised plan\n", encoding="utf-8")
     result = call(env, plan)
     assert "could not write the plan copy" in result["permissionDecisionReason"]
@@ -311,6 +316,17 @@ def test_configured_state_base_can_be_a_symlink(tmp_path):
     alias.symlink_to(actual, target_is_directory=True)
     assert "Pass 1" in call(env, plan)["permissionDecisionReason"]
     assert Path(calls(env)[0]["argv"][1]).is_relative_to(actual.resolve())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="checks Windows plan-copy ACL and local Git exclusion")
+def test_default_windows_state_accepts_junctioned_profile(tmp_path):
+    env, plan = setup(tmp_path)
+    home = tmp_path / "physical-home"
+    home.mkdir()
+    create_junction(tmp_path / "home", home)
+    env.pop("XDG_STATE_HOME")
+    assert "Pass 1" in call(env, plan)["permissionDecisionReason"]
+    assert Path(calls(env)[0]["argv"][1]).is_relative_to(home / ".local/state")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="checks Windows plan-copy ACL and local Git exclusion")

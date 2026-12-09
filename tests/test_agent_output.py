@@ -105,6 +105,37 @@ def test_non_git_project_and_invalid_paths(tmp_path):
     assert output("check-staged", tmp_path).returncode == 0
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows drive and root parsing")
+@pytest.mark.parametrize("relative", [r"\outside.md", "/outside.md", "D:outside.md"])
+def test_non_git_project_rejects_windows_rooted_and_drive_relative_paths(tmp_path, relative):
+    result = output("prepare", tmp_path, relative)
+    assert result.returncode == 1
+    assert "relative to the output directory" in result.stderr
+    assert not (tmp_path / ".agent-output").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires a Windows junction")
+def test_refuses_a_junction_added_after_output_path_validation(tmp_path, monkeypatch, capsys):
+    import runpy
+    from windows_test_support import create_junction
+
+    main = runpy.run_path(str(HELPER))["main"]
+    output_path = main.__globals__["output_path"]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    def redirect_after_validation(root, relative):
+        target = output_path(root, relative)
+        create_junction(root / ".agent-output", outside)
+        return target
+
+    monkeypatch.setitem(main.__globals__, "output_path", redirect_after_validation)
+    monkeypatch.setattr(sys, "argv", [str(HELPER), "prepare", str(tmp_path), "session/report.md"])
+    assert main() == 1
+    assert "unexpected Windows filesystem object" in capsys.readouterr().err
+    assert not (outside / "session").exists()
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_symlink_and_git_index_override_stop_preparation(repo, tmp_path):
     outside = tmp_path / "outside"

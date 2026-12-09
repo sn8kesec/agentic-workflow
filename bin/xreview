@@ -489,7 +489,10 @@ def load_opencode_go_config():
             return None, None, f"OpenCode Go config not found at {cfg_path}"
         return _load_opencode_go_file(cfg_path)
 
-    host_path = Path.home() / ".jail-provider-inputs/opencode-go.json"
+    home = Path.home()
+    if platform.WINDOWS:
+        home = home.resolve()
+    host_path = home / ".jail-provider-inputs/opencode-go.json"
     if host_path.is_file():
         return _load_opencode_go_file(host_path)
 
@@ -1373,6 +1376,12 @@ def resolve_dirs(args):
     where = Path(args.target).resolve().parent if args.mode in PLAN_MODES else Path.cwd()
     top = run(["git", "-C", str(where), "rev-parse", "--show-toplevel"]).stdout.strip()
     common = run(["git", "-C", str(where), "rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.strip()
+    if platform.WINDOWS and top:
+        checkout = Path(top)
+        base = checkout.resolve()
+        if common and Path(common).is_relative_to(checkout):
+            common = str(base / Path(common).relative_to(checkout))
+        top = str(base)
 
     if args.mode == "diff" and top:
         pinned = pinned_diff_dirs(args, top, common)
@@ -3022,7 +3031,10 @@ def load_native_bridge():
 
 
 def model_note_path():
-    return Path(os.environ.get("CHIEF_HOME") or Path.home() / ".local/share/chief") / "models.json"
+    home = Path.home()
+    if platform.WINDOWS:
+        home = home.resolve()
+    return Path(os.environ.get("CHIEF_HOME") or home / ".local/share/chief") / "models.json"
 
 
 def read_model_note():

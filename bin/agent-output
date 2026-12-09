@@ -105,14 +105,17 @@ def append_ignore(fd):
 
 def output_path(root, relative_file):
     relative = Path(relative_file)
-    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+    if relative.anchor or not relative.parts or ".." in relative.parts:
         raise ValueError("specify a file path relative to the output directory")
-    target = root
+    directory = root / OUTPUT
+    target = directory / relative
+    if not target.is_relative_to(directory):
+        raise ValueError("specify a file path relative to the output directory")
+    parent = root
     for part in (OUTPUT, *relative.parts[:-1]):
-        target /= part
-        if platform.is_reparse(target) or (target.exists() and not target.is_dir()):
-            raise ValueError(f"output directory component is not a real directory: {target}")
-    target /= relative.name
+        parent /= part
+        if platform.is_reparse(parent) or (parent.exists() and not parent.is_dir()):
+            raise ValueError(f"output directory component is not a real directory: {parent}")
     try:
         info = target.lstat()
     except FileNotFoundError:

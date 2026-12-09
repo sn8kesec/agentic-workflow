@@ -90,6 +90,14 @@ def write_executable(path, source):
     return exe
 
 
+def create_junction(path, target):
+    import runpy
+
+    platform = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/skills_platform.py"))
+    with platform["open_directory"](path.parent, write=True) as directory:
+        platform["_create_junction"](directory, path.name, target)
+
+
 def set_profile(monkeypatch, home):
     from conftest import profile_env
     for name, value in profile_env(Path(home)).items():

@@ -62,6 +62,8 @@ GIT_CONTEXT = (
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
+if platform.WINDOWS:
+    HOME = HOME.resolve()
 REQUIRE_INSTALL_CLONE = True  # tests turn this off
 START, END = "<!-- cross-review:start (managed by claude-skills/bin/install) -->", "<!-- cross-review:end -->"
 A_START, A_END = "<!-- agents-md:start (managed by claude-skills/bin/install) -->", "<!-- agents-md:end -->"
@@ -1363,7 +1365,7 @@ def skill_body(path):
 
 
 def plan_windows_path(home):
-    directory = (home / ".local/bin").resolve()
+    directory = home / ".local/bin"
     launcher = directory / "xreview.exe"
     legacy = directory / "xreview.cmd"
     changes, refused = [], []
