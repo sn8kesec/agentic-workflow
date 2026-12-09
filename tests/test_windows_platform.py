@@ -62,6 +62,21 @@ def test_git_resolution_ignores_the_current_directory(platform, tmp_path, monkey
     assert argv == [str(trusted / "git.exe"), "--version"]
 
 
+def test_npm_reviewer_matches_windows_command_case(platform, tmp_path):
+    launcher = tmp_path / "CODEX.CMD"
+    launcher.touch()
+    node = tmp_path / "node.exe"
+    node.touch()
+    package = tmp_path / "node_modules/@openai/codex"
+    entry = package / "bin/codex.js"
+    entry.parent.mkdir(parents=True)
+    entry.touch()
+    (package / "package.json").write_text(json.dumps({
+        "name": "@openai/codex", "bin": {"codex": "bin/codex.js"},
+    }), encoding="utf-8")
+    assert platform.executable_words([launcher, "--version"]) == [str(node), str(entry), "--version"]
+
+
 @pytest.mark.parametrize("junction", [False, True])
 def test_settings_replacement_keeps_protected_acl(platform, tmp_path, monkeypatch, junction):
     import runpy
@@ -90,6 +105,89 @@ def test_settings_replacement_keeps_protected_acl(platform, tmp_path, monkeypatc
                 stream.write("old")
         write(path)
         assert platform.private_read(physical / name) == "new"
+
+
+@pytest.mark.parametrize("unprotected_descriptor", [False, True])
+def test_settings_replacement_keeps_file_acl_under_broader_parent(
+    platform, tmp_path, monkeypatch, unprotected_descriptor,
+):
+    import ctypes
+    import runpy
+
+    def powershell(path, script):
+        result = subprocess.run(
+            [platform.system_powershell(), "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference = 'Stop'\n" + script],
+            env={**os.environ, "ACL_TEST_PATH": str(path)}, capture_output=True, timeout=30, check=True,
+        )
+        return result.stdout
+
+    def acl(path):
+        return json.loads(powershell(path, """
+            $acl = Get-Acl -LiteralPath $env:ACL_TEST_PATH
+            $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+            ConvertTo-Json -Compress -InputObject @($rules | ForEach-Object {
+                "$($_.IdentityReference.Value) $($_.FileSystemRights) $($_.AccessControlType)"
+            })
+        """))
+
+    target_folder = tmp_path / "target"
+    platform.private_mkdir(target_folder)
+    settings = target_folder / "settings"
+    settings.write_text("old", encoding="utf-8")
+    original = acl(settings)
+    assert original and not any(entry.startswith("S-1-1-0 ") for entry in original)
+
+    descriptor = platform.Ptr()
+    sddl = f"D:P(A;OICI;FA;;;{platform.user_identity()})(A;OIIO;FR;;;WD)"
+    platform._check(platform.advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(descriptor), None,
+    ))
+    try:
+        # SetFileSecurityW changes the folder's ACL without propagating it to existing files.
+        set_security = platform._bind(platform.advapi, "SetFileSecurityW", platform.w.BOOL,
+                                      platform.w.LPCWSTR, platform.w.DWORD, platform.Ptr)
+        platform._check(set_security(str(target_folder), 4, descriptor))
+    finally:
+        platform.kernel.LocalFree(descriptor)
+
+    sibling = target_folder / "ordinary"
+    sibling.touch()
+    assert any(entry.startswith("S-1-1-0 ") for entry in acl(sibling))
+    assert acl(settings) == original
+
+    atomic_write = runpy.run_path(str(MODULE.parents[1] / "bin/install"))["atomic_write"]
+    if unprotected_descriptor:
+        # Windows can protect a file when the parent no longer matches. Supply an
+        # unprotected copy of the same ACL to exercise replacement in that case.
+        get_security = platform.advapi.GetSecurityInfo
+        set_control = platform._bind(platform.advapi, "SetSecurityDescriptorControl", platform.w.BOOL,
+                                     platform.Ptr, platform.w.USHORT, platform.w.USHORT)
+
+        def get_unprotected(*args):
+            status = get_security(*args)
+            if status == 0 and args[2] == 4:
+                returned = ctypes.cast(args[-1], ctypes.POINTER(platform.Ptr)).contents
+                platform._check(set_control(returned, 0x1000, 0))
+            return status
+
+        monkeypatch.setattr(platform.advapi, "GetSecurityInfo", get_unprotected)
+        monkeypatch.setitem(atomic_write.__globals__, "platform", platform)
+
+    fd, staged = platform.stage_settings_file(settings)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            assert acl(staged) == original
+            stream.write("new")
+    finally:
+        Path(staged).unlink()
+
+    atomic_write(settings, "old", "new")
+    assert settings.read_text(encoding="utf-8") == "new"
+    assert acl(settings) == original
+    backup = settings.with_name("settings.claude-skills-backup")
+    assert backup.read_text(encoding="utf-8") == "old"
+    assert acl(backup) == original
 
 
 def test_reviewer_pipe_signals_eof_after_read_error(platform):

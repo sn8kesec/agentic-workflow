@@ -71,11 +71,13 @@ On macOS, `bin/install --timer --apply` also runs `bin/refresh` every two minute
 Install Git for Windows and the standard 64-bit build of CPython 3.12 with pip. Open PowerShell as your regular user. If `Get-Command python.exe` finds the Microsoft Store alias under `Microsoft\WindowsApps`, set `$python` to the full path of the CPython executable you installed. These commands create a fresh install clone. If that path already exists, verify its origin before updating it.
 
 ```powershell
+if (-not $python) {
+    $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+}
 $install = Join-Path $env:USERPROFILE '.claude-skills'
 if (Test-Path -LiteralPath $install) { throw 'The install path already exists.' }
 git clone https://github.com/sn8kesec/agentic-workflow.git $install
 if ($LASTEXITCODE -ne 0) { throw 'The clone failed.' }
-$python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
 & $python -X utf8 (Join-Path $install 'bin\install') --apply
 ```
 
@@ -94,7 +96,9 @@ On Windows, run the installer commands in step 2 through the same CPython interp
 
 ```powershell
 $install = Join-Path $env:USERPROFILE '.claude-skills'
-$python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+if (-not $python) {
+    $python = (Get-Command python.exe -CommandType Application -ErrorAction Stop).Source
+}
 & $python -X utf8 (Join-Path $install 'bin\install') --disable-plan-review --apply
 & $python -X utf8 (Join-Path $install 'bin\install') --uninstall-optional --apply
 ```

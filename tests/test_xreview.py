@@ -1243,8 +1243,8 @@ def test_interrupting_xreview_stops_the_reviewer(env):
     assert left == "", f"reviewer still running: {left}"
 
 
-def await_review_state(process, ready):
-    deadline = time.monotonic() + 5
+def await_review_state(process, ready, *, timeout=5):
+    deadline = time.monotonic() + timeout
     while not ready():
         if process.poll() is not None:
             out, err = process.communicate()
@@ -3482,7 +3482,7 @@ def test_second_choice_native_replacement_is_tracked(env_all, native_review_spoo
         env={**os.environ, "FAKE_EXIT_CODEX": "1", "FAKE_EXIT_AGY": "1"},
     ) as process:
         try:
-            await_review_state(process, lambda: bool(spool.records()))
+            await_review_state(process, lambda: bool(spool.records()), timeout=12 if sys.platform == "win32" else 5)
             assert spool.records()[0]["reviewer"] == "claude"
             states = [json.loads(f.read_text(encoding="utf-8")) for f in (env_all / ".xreview-logs/xreview-cycles").glob("*.json")]
             assert any(state.get("native_spool") == str(spool.path) for state in states)

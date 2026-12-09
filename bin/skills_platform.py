@@ -203,6 +203,7 @@ else:
     _bind(advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", w.BOOL, w.LPCWSTR, w.DWORD, ctypes.POINTER(Ptr), Ptr)
     _bind(advapi, "GetSecurityInfo", w.DWORD, w.HANDLE, w.DWORD, w.DWORD, ctypes.POINTER(Ptr), Ptr, ctypes.POINTER(Ptr), Ptr, ctypes.POINTER(Ptr))
     _bind(advapi, "GetSecurityDescriptorControl", w.BOOL, Ptr, ctypes.POINTER(w.USHORT), PULONG)
+    _bind(advapi, "SetSecurityDescriptorControl", w.BOOL, Ptr, w.USHORT, w.USHORT)
     _bind(advapi, "GetAce", w.BOOL, Ptr, w.DWORD, ctypes.POINTER(Ptr))
     _bind(advapi, "IsValidAcl", w.BOOL, Ptr)
     _bind(nt, "NtCreateFile", w.LONG, ctypes.POINTER(w.HANDLE), w.ULONG, ctypes.POINTER(ObjectAttributes),
@@ -217,6 +218,7 @@ else:
     DELETE = 0x10000
     READ_CONTROL = 0x20000
     WRITE_DAC = 0x40000
+    SE_DACL_PROTECTED = 0x1000
     TRAVERSE = 0x20
     ALL_FILE_ACCESS = 0x1F01FF
     SHARE_READ_WRITE = 3
@@ -293,7 +295,7 @@ else:
             control, revision = w.USHORT(), w.ULONG()
             _check(advapi.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)))
             sid = user_identity()
-            if owner and dacl and control.value & 0x1000 and _sid_string(owner) == sid and advapi.IsValidAcl(dacl):
+            if owner and dacl and control.value & SE_DACL_PROTECTED and _sid_string(owner) == sid and advapi.IsValidAcl(dacl):
                 header = ctypes.string_at(dacl, 8)
                 if int.from_bytes(header[4:6], "little") == 1:
                     ace = Ptr()
@@ -661,7 +663,8 @@ else:
             raise FileNotFoundError(errno.ENOENT, "executable not found", words[0])
         if executable.suffix.lower() == ".exe":
             return [str(executable), *words[1:]]
-        package = _NPM_PACKAGES.get(executable.stem.lower())
+        command_name = executable.stem.lower()
+        package = _NPM_PACKAGES.get(command_name)
         if executable.suffix.lower() != ".cmd" or package is None:
             raise OSError(f"install the native .exe or a supported npm launcher for {executable.stem}; cannot launch {executable}")
         root = (executable.parent / "node_modules").joinpath(*package).resolve(strict=True)
@@ -670,7 +673,7 @@ else:
             raise OSError(f"unexpected npm package behind {executable}")
         entries = manifest.get("bin")
         if isinstance(entries, dict):
-            entries = entries.get(executable.stem)
+            entries = entries.get(command_name)
         if not isinstance(entries, str):
             raise OSError(f"the npm package behind {executable} has no matching bin entry")
         entry = (root / entries).resolve(strict=True)
@@ -881,6 +884,8 @@ else:
             if result:
                 raise ctypes.WinError(result)
             stack.callback(kernel.LocalFree, descriptor)
+            # Windows would otherwise merge the parent's inheritable ACEs at creation.
+            _check(advapi.SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
             with _open_relative(parent, name, WRITE | DELETE, directory=False, disposition=FILE_CREATE,
                                 descriptor=descriptor) as replacement:
                 try:
