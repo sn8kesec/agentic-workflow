@@ -3331,6 +3331,12 @@ def test_author_provider_out_suggests_reassigning_and_all_out_asks(env_all):
     ("too many requests", None),
 ])
 def test_quota_reset_times(text, expected):
+    if "America/Chicago" in text:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo("America/Chicago")
+        except ZoneInfoNotFoundError:
+            pytest.skip("this Python has no time zone data")
     module = load("xreview", ROOT / "bin/xreview")
     now = module.datetime.datetime(2026, 12, 1, tzinfo=module.datetime.timezone.utc)
     reset = module.quota_reset(text, now)

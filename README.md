@@ -68,7 +68,7 @@ On macOS, `bin/install --timer --apply` also runs `bin/refresh` every two minute
 
 ## Native Windows setup
 
-Install Git for Windows and the standard 64-bit build of CPython 3.12 with pip. Open PowerShell as your regular user. If `Get-Command python.exe` finds the Microsoft Store alias under `Microsoft\WindowsApps`, set `$python` to the full path of the CPython executable you installed. These commands create a fresh install clone. If that path already exists, verify its origin before updating it.
+Install Git for Windows and the standard 64-bit build of CPython 3.12 with pip. Open PowerShell as your regular user. Installs from an elevated (Administrator) prompt aren't supported yet: the installer refuses to rewrite settings with a private-state error, and a follow-up PR will fix it. If `Get-Command python.exe` finds the Microsoft Store alias under `Microsoft\WindowsApps`, set `$python` to the full path of the CPython executable you installed. These commands create a fresh install clone. If that path already exists, verify its origin before updating it.
 
 ```powershell
 if (-not $python) {
