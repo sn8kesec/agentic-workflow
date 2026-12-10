@@ -2,12 +2,21 @@
 """Prepare a local artifact path or check that Git has no outputs staged."""
 
 import argparse
-import fcntl
 import os
+import importlib.util
 from pathlib import Path
 import stat
 import subprocess
 import sys
+
+
+_platform_path = Path(__file__).resolve().with_name("skills_platform.py")
+platform = sys.modules.get("_claude_skills_platform")
+if platform is None or Path(platform.__file__) != _platform_path:
+    _platform_spec = importlib.util.spec_from_file_location("_claude_skills_platform", _platform_path)
+    platform = importlib.util.module_from_spec(_platform_spec)
+    _platform_spec.loader.exec_module(platform)
+    sys.modules[_platform_spec.name] = platform
 
 
 OUTPUT = ".agent-output"
@@ -28,7 +37,7 @@ def git(directory, *args, allowed=(0,)):
     env = {key: value for key, value in os.environ.items() if key not in STRIPPED_ENV}
     env["LC_ALL"] = "C"
     result = subprocess.run(
-        ["git", "-C", str(directory), *args],
+        platform.command_words(["git", "-C", str(directory), *args], env),
         env=env, capture_output=True,
     )
     if result.returncode not in allowed:
@@ -68,35 +77,45 @@ def ensure_ignored(root, path):
     if not is_ignored(root, directory):
         raw = git(root, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").stdout
         exclude = Path(os.fsdecode(raw).removesuffix("\n"))
-        if not exclude.is_absolute() or exclude.parent.is_symlink():
+        if not exclude.is_absolute() or platform.is_reparse(exclude.parent):
             raise ValueError("Git did not resolve a regular repository-local exclude path")
-        exclude.parent.mkdir(exist_ok=True)
-        fd = os.open(exclude, os.O_APPEND | os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
-        with os.fdopen(fd, "a+b") as target:
-            if not stat.S_ISREG(os.fstat(target.fileno()).st_mode):
-                raise ValueError("Git's local exclude is not a regular file")
-            fcntl.flock(target, fcntl.LOCK_EX)
-            target.seek(0)
-            contents = target.read()
-            if PATTERN not in contents.splitlines():
-                if contents and not contents.endswith(b"\n"):
-                    target.write(b"\n")
-                target.write(PATTERN + b"\n")
-                target.flush()
+        if platform.WINDOWS:
+            platform.append_git_excludes(exclude, (PATTERN,))
+        else:
+            exclude.parent.mkdir(exist_ok=True)
+            fd = os.open(exclude, os.O_APPEND | os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+            append_ignore(fd)
     if not is_ignored(root, directory) or not is_ignored(root, path.as_posix()):
         raise ValueError(f"Git does not ignore {directory} or the requested path. Check .gitignore and Git's info/exclude")
 
 
+def append_ignore(fd):
+    with os.fdopen(fd, "a+b") as target:
+        if not stat.S_ISREG(os.fstat(target.fileno()).st_mode):
+            raise ValueError("Git's local exclude is not a regular file")
+        platform.lock(target)
+        target.seek(0)
+        contents = target.read()
+        if PATTERN not in contents.splitlines():
+            if contents and not contents.endswith(b"\n"):
+                target.write(b"\n")
+            target.write(PATTERN + b"\n")
+            target.flush()
+
+
 def output_path(root, relative_file):
     relative = Path(relative_file)
-    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+    if relative.anchor or not relative.parts or ".." in relative.parts:
         raise ValueError("specify a file path relative to the output directory")
-    target = root
+    directory = root / OUTPUT
+    target = directory / relative
+    if not target.is_relative_to(directory):
+        raise ValueError("specify a file path relative to the output directory")
+    parent = root
     for part in (OUTPUT, *relative.parts[:-1]):
-        target /= part
-        if target.is_symlink() or (target.exists() and not target.is_dir()):
-            raise ValueError(f"output directory component is not a real directory: {target}")
-    target /= relative.name
+        parent /= part
+        if platform.is_reparse(parent) or (parent.exists() and not parent.is_dir()):
+            raise ValueError(f"output directory component is not a real directory: {parent}")
     try:
         info = target.lstat()
     except FileNotFoundError:
@@ -123,7 +142,11 @@ def main():
             target = output_path(root, args.file)
             if is_repo:
                 ensure_ignored(root, target.relative_to(root))
-            target.parent.mkdir(parents=True, exist_ok=True)
+            if platform.WINDOWS:
+                with platform.open_directory(target.parent, create=True):
+                    pass
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
             print(target)
     except (OSError, ValueError) as error:
         print(f"agent-output: {error}", file=sys.stderr)
@@ -132,4 +155,5 @@ def main():
 
 
 if __name__ == "__main__":
+    platform.configure_stdio()
     sys.exit(main())

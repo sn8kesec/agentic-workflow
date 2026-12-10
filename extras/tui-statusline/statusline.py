@@ -18,7 +18,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 try:
-    CATALOG = json.loads((ROOT / "model-catalog.json").read_text())
+    CATALOG = json.loads((ROOT / "model-catalog.json").read_text(encoding="utf-8"))
 except (OSError, ValueError):
     CATALOG = {"models": []}
 
@@ -71,7 +71,7 @@ def usage_config():
 
 def usage_source():
     try:
-        return "api" if usage_config().read_text().strip() == "api" else "subscription"
+        return "api" if usage_config().read_text(encoding="utf-8").strip() == "api" else "subscription"
     except (OSError, ValueError):
         return "subscription"
 
@@ -79,13 +79,14 @@ def usage_source():
 def set_usage_source(source):
     path = usage_config()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as out:
-        temp = Path(out.name)
-        try:
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as out:
+            temp = Path(out.name)
             out.write(source + "\n")
-            out.flush()
-            os.replace(temp, path)
-        finally:
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
             temp.unlink(missing_ok=True)
 
 
@@ -112,7 +113,7 @@ def budget(trigger=None):
     key = hashlib.sha256(("v2\0" + endpoint + "\0" + token).encode()).hexdigest()
     cache_file = cache_root() / (key + ".json")
     try:
-        cached = json.loads(cache_file.read_text())
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
         ttl = 15 if "error" in cached else 60
         age = time.time() - cached.get("fetched_at", cache_file.stat().st_mtime)
         if trigger == "state" and "error" not in cached and age < 300:
@@ -156,7 +157,7 @@ def budget(trigger=None):
         cache_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp = tempfile.mkstemp(dir=cache_file.parent, prefix=f".{cache_file.name}.")
         try:
-            with os.fdopen(fd, "w") as out:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
                 json.dump(result, out)
             os.replace(tmp, cache_file)
         finally:
@@ -263,7 +264,7 @@ def format_limit(limit):
 
 def claude_settings():
     try:
-        settings = json.loads((claude_config_dir() / "settings.json").read_text())
+        settings = json.loads((claude_config_dir() / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return settings if isinstance(settings, dict) else {}
@@ -541,4 +542,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

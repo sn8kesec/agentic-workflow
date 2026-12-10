@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
+import sys
 from pathlib import Path
 import time
 
@@ -20,7 +21,10 @@ REQUEST_ID = "a" * 32
 @pytest.fixture
 def spool(tmp_path):
     directory = tmp_path / "spool"
-    directory.mkdir(mode=0o700)
+    if sys.platform == "win32":
+        native.platform.private_mkdir(directory)
+    else:
+        directory.mkdir(mode=0o700)
     return native.NativeSpool(directory)
 
 
@@ -32,7 +36,7 @@ def request(*, after=30_000):
         "model": "claude-opus-5-5",
         "effort": "medium",
         "prompt": "Review the pinned snapshot.",
-        "reviewSnapshotPath": "/snapshot/workspace",
+        "reviewSnapshotPath": str(Path.cwd().anchor + "snapshot/workspace"),
         "deadlineUnixMs": now + after,
         "passDeadlineUnixMs": now + 60_000,
     }
@@ -127,6 +131,7 @@ def test_request_is_immutable_and_can_record_missing_capacity(spool):
     assert spool.records() == [{**published, "state": "terminal", "result": unavailable}]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_spool_rejects_symlink_directory_and_foreign_modes(spool, tmp_path):
     link = tmp_path / "link"
     link.symlink_to(spool.path, target_is_directory=True)
@@ -140,11 +145,15 @@ def test_spool_rejects_symlink_directory_and_foreign_modes(spool, tmp_path):
 def test_active_spool_rejects_replaced_directory(spool, tmp_path):
     spool.publish(request())
     spool.path.rename(tmp_path / "original")
-    spool.path.mkdir(mode=0o700)
+    if sys.platform == "win32":
+        native.platform.private_mkdir(spool.path)
+    else:
+        spool.path.mkdir(mode=0o700)
     with pytest.raises(ValueError, match="replaced"):
         spool.claim(REQUEST_ID)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_spool_rejects_symlink_and_hardlinked_records(spool, tmp_path):
     filename = spool.path / f"{REQUEST_ID}.json"
     spool.publish(request())
@@ -160,6 +169,7 @@ def test_spool_rejects_symlink_and_hardlinked_records(spool, tmp_path):
         spool.read("../private-outside")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="changes POSIX ownership mode bits")
 def test_native_create_temp_uses_private_parent(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(native.tempfile, "tempdir", str(tmp_path))
     assert native.command(["native-create", "--temp"]) == 0

@@ -1,3 +1,4 @@
+import sys
 import importlib.util, io, zipfile
 from pathlib import Path
 import pytest
@@ -11,7 +12,7 @@ spec.loader.exec_module(build)
 def make(tmp_path, name, fm):
     d = tmp_path / name
     d.mkdir()
-    (d / "SKILL.md").write_text(fm)
+    (d / "SKILL.md").write_text(fm, encoding="utf-8")
     return d
 
 
@@ -35,7 +36,7 @@ def test_invalid_skills_are_reported(tmp_path, fm, needle):
 def test_zip_top_level_is_the_skill_folder_and_is_reproducible(tmp_path, monkeypatch):
     s = make(tmp_path, "demo", "---\nname: demo\ndescription: d\n---\n")
     (s / "scripts").mkdir()
-    (s / "scripts/run.py").write_text("print(1)\n")
+    (s / "scripts/run.py").write_text("print(1)\n", encoding="utf-8")
     (s / "__pycache__").mkdir()
     (s / "__pycache__/x.pyc").write_bytes(b"junk")
     monkeypatch.setattr(build, "DIST", tmp_path / "dist")
@@ -45,10 +46,11 @@ def test_zip_top_level_is_the_skill_folder_and_is_reproducible(tmp_path, monkeyp
     assert names == ["demo/SKILL.md", "demo/scripts/run.py"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_builder_rejects_symlinks_before_opening_the_zip(tmp_path, monkeypatch):
     skill = make(tmp_path, "demo", "---\nname: demo\ndescription: d\n---\n")
     outside = tmp_path / "outside.md"
-    outside.write_text("outside the skill")
+    outside.write_text("outside the skill", encoding="utf-8")
     (skill / "reference.md").symlink_to(outside)
     dest = tmp_path / "dist"
     monkeypatch.setattr(build, "DIST", dest)
@@ -61,7 +63,7 @@ def test_builder_rejects_symlinks_before_opening_the_zip(tmp_path, monkeypatch):
 def test_plugin_folder_ships_nothing_claude_ai_refuses():
     """claude.ai rejects a plugin with a top-level bin/; the repo's tools must stay outside the plugin."""
     import json
-    market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text())
+    market = json.loads((ROOT / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
     plugin_dir = (ROOT / market["plugins"][0]["source"]).resolve()
     assert plugin_dir != ROOT.resolve() and plugin_dir.is_relative_to(ROOT.resolve())
     assert not (plugin_dir / "bin").exists()

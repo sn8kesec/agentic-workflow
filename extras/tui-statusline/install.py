@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install the standalone 4-TUI status line for Claude Code, Antigravity, Grok Build and Codex."""
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,16 @@ import tempfile
 import uuid
 
 SOURCE = Path(__file__).resolve().parent
+WINDOWS = sys.platform == "win32"
+if WINDOWS:
+    _platform_path = SOURCE.parents[1] / "bin/skills_platform.py"
+    platform = sys.modules.get("_claude_skills_platform")
+    if platform is None or Path(platform.__file__) != _platform_path:
+        _platform_spec = importlib.util.spec_from_file_location("_claude_skills_platform", _platform_path)
+        platform = importlib.util.module_from_spec(_platform_spec)
+        _platform_spec.loader.exec_module(platform)
+        sys.modules[_platform_spec.name] = platform
+
 FILES = ("statusline.py", "codex_statusline.py", "terminal-statusline.sh", "configuration.env.example")
 LEGACY_CODEX_WIDGETS = [
     "context-used",
@@ -29,7 +40,7 @@ CODEX_WIDGETS = ["model-with-reasoning", "context-used", "five-hour-limit", "wee
 
 def regular(path):
     """Refuse to write through a symlink or over a non-file."""
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    if (platform.is_reparse(path) if WINDOWS else path.is_symlink()) or (path.exists() and not path.is_file()):
         raise SystemExit(f"{path} must be a regular file, not a symlink; move it aside, then rerun")
     return path
 
@@ -37,11 +48,17 @@ def regular(path):
 def replace_atomic(path, text):
     regular(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
-    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    if WINDOWS and path.exists():
+        fd, name = platform.stage_settings_file(path)
+        tmp = Path(name)
+    else:
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
+        mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as stream:
-            os.fchmod(stream.fileno(), mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if not WINDOWS:
+                os.fchmod(stream.fileno(), mode)
             stream.write(text)
         os.replace(tmp, path)
     finally:
@@ -50,7 +67,11 @@ def replace_atomic(path, text):
 
 def with_newer_python(code, data, *args):
     for exe in ("python3.14", "python3.13", "python3.12", "python3.11"):
-        if found := shutil.which(exe):
+        try:
+            found = platform.executable_words([exe])[0] if WINDOWS else shutil.which(exe)
+        except OSError:
+            continue
+        if found:
             proc = subprocess.run([found, "-I", "-c", code, *args], input=data, capture_output=True, text=True)
             if proc.returncode:
                 detail = proc.stderr.strip().splitlines()[-1:] or ["invalid TOML"]
@@ -150,6 +171,9 @@ def upsert_toml_section_keys(text, section_header, desired_lines):
 def is_managed_runner(cmd_str, target):
     if not isinstance(cmd_str, str) or not cmd_str.strip():
         return False
+    if WINDOWS and any(platform.is_python_command(cmd_str, target / "statusline.py", "--vendor", vendor)
+                       for vendor in ("agy", "claude", "grok")):
+        return True
     known_scripts = {
         str((target / "terminal-statusline.sh").resolve()),
         str((Path.home() / ".local/share/tui-statusline/terminal-statusline.sh").resolve()),
@@ -164,7 +188,7 @@ def is_managed_runner(cmd_str, target):
 
 def plan_json_statusline(settings_path, wanted, target, force=False):
     regular(settings_path)
-    old = settings_path.read_text() if settings_path.exists() else ""
+    old = settings_path.read_text(encoding="utf-8") if settings_path.exists() else ""
     try:
         data = json.loads(old) if settings_path.exists() else {}
     except ValueError:
@@ -222,7 +246,7 @@ def plan_codex(config_path, force=False):
 def read_toml_config(path):
     regular(path)
     try:
-        old = path.read_text() if path.exists() else ""
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
     except (OSError, UnicodeError) as e:
         raise SystemExit(f"{path} couldn't be read ({e})") from None
     if not old.strip():
@@ -298,7 +322,11 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     target = Path(args.target).expanduser().resolve()
-    runner = shlex.quote(str(target / "terminal-statusline.sh"))
+    def command(vendor):
+        if WINDOWS:
+            return platform.python_command(target / "statusline.py", "--vendor", vendor)
+        runner = shlex.quote(str(target / "terminal-statusline.sh"))
+        return f"sh {runner} --vendor {vendor}"
 
     claude_path = Path(
         args.claude_settings
@@ -328,7 +356,7 @@ def main(argv=None):
     if "claude" in selected:
         changes.append(plan_json_statusline(
             claude_path,
-            {"type": "command", "command": f"sh {runner} --vendor claude"},
+            {"type": "command", "command": command("claude")},
             target=target,
             force=args.force,
         ))
@@ -338,7 +366,7 @@ def main(argv=None):
             agy_path,
             {
                 "type": "command",
-                "command": f"sh {runner} --vendor agy",
+                "command": command("agy"),
                 "enabled": True,
                 "stack_with_default": False,
             },
@@ -347,7 +375,7 @@ def main(argv=None):
         ))
         wired.append(f"agy ({agy_path})")
     if "grok" in selected:
-        changes.append(plan_grok(grok_path, f"sh {runner} --vendor grok", target=target, force=args.force))
+        changes.append(plan_grok(grok_path, command("grok"), target=target, force=args.force))
         wired.append(f"grok ({grok_path})")
     if "codex" in selected:
         changes.append(plan_codex(codex_path, force=args.force))
@@ -362,7 +390,7 @@ def main(argv=None):
     copy_bundle(target)
     for path, old, new in changes:
         regular(path)
-        if (path.read_text() if path.exists() else "") != old:
+        if (path.read_text(encoding="utf-8") if path.exists() else "") != old:
             raise SystemExit(f"{path} changed during installation; rerun the installer")
         if old != new:
             replace_atomic(path, new)
@@ -372,4 +400,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

@@ -2,9 +2,9 @@
 
 import argparse
 from contextlib import contextmanager
-import fcntl
 import json
 import os
+import importlib.util
 from pathlib import Path
 import re
 import stat
@@ -14,19 +14,34 @@ import time
 import uuid
 
 
+_platform_path = Path(__file__).resolve().with_name("skills_platform.py")
+platform = sys.modules.get("_claude_skills_platform")
+if platform is None or Path(platform.__file__) != _platform_path:
+    _platform_spec = importlib.util.spec_from_file_location("_claude_skills_platform", _platform_path)
+    platform = importlib.util.module_from_spec(_platform_spec)
+    _platform_spec.loader.exec_module(platform)
+    sys.modules[_platform_spec.name] = platform
+
+
 MAX_RECORD_BYTES = 4 * 1024 * 1024
 MAX_RESULT_BYTES = 512 * 1024
 REQUEST_ID = re.compile(r"[a-f0-9]{32}")
 REVIEWERS = frozenset({"claude", "codex", "agy"})
 LEGACY_REVIEWERS = REVIEWERS | {"grok"}  # older spools can still hold finished Grok requests
 TERMINAL_STATUSES = frozenset({"completed", "failed", "unavailable"})
-FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK
+FILE_FLAGS = 0 if platform.WINDOWS else os.O_NOFOLLOW | os.O_NONBLOCK
 
 
 def _request_name(request_id):
     if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
         raise ValueError("invalid native review request ID")
     return f"{request_id}.json"
+
+
+def _open_record(directory, name, flags):
+    if platform.WINDOWS:
+        return platform.open_file(directory, name, flags, private=True)
+    return os.open(name, flags | FILE_FLAGS, 0o600, dir_fd=directory)
 
 
 def _validate_file(fd):
@@ -61,11 +76,20 @@ class NativeSpool:
         self.path = Path(path).absolute()
         self._identity = None
         with self._directory() as directory:
-            info = os.fstat(directory)
-            self._identity = (info.st_dev, info.st_ino)
+            if platform.WINDOWS:
+                self._identity = platform.directory_identity(directory)
+            else:
+                info = os.fstat(directory)
+                self._identity = (info.st_dev, info.st_ino)
 
     @contextmanager
     def _directory(self):
+        if platform.WINDOWS:
+            with platform.open_directory(self.path, private=True, write=True) as directory:
+                if self._identity is not None and self._identity != platform.directory_identity(directory):
+                    raise ValueError("native review spool directory has been replaced")
+                yield directory
+            return
         fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             info = os.fstat(fd)
@@ -80,10 +104,11 @@ class NativeSpool:
     @contextmanager
     def _locked(self):
         with self._directory() as directory:
-            lock = os.open(".lock", os.O_RDWR | os.O_CREAT | FILE_FLAGS, 0o600, dir_fd=directory)
+            lock = _open_record(directory, ".lock", os.O_RDWR | os.O_CREAT)
             try:
-                _validate_file(lock)
-                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not platform.WINDOWS:
+                    _validate_file(lock)
+                platform.lock(lock)
                 yield directory
             finally:
                 os.close(lock)
@@ -91,9 +116,10 @@ class NativeSpool:
     @staticmethod
     def _read(directory, request_id):
         name = _request_name(request_id)
-        fd = os.open(name, os.O_RDONLY | FILE_FLAGS, dir_fd=directory)
+        fd = _open_record(directory, name, os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
-            _validate_file(stream.fileno())
+            if not platform.WINDOWS:
+                _validate_file(stream.fileno())
             record = _load_object(stream, MAX_RECORD_BYTES)
         state = record.get("state")
         text_fields = ("reviewer", "model", "effort", "prompt", "reviewSnapshotPath")
@@ -118,6 +144,10 @@ class NativeSpool:
         if len(payload) > MAX_RECORD_BYTES:
             raise ValueError("native review record exceeds the size limit")
         name = _request_name(record["id"])
+        if platform.WINDOWS:
+            with platform.staging_file(directory, name) as stream:
+                stream.write(payload)
+            return
         temporary = f".{uuid.uuid4().hex}.tmp"
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, 0o600, dir_fd=directory)
         try:
@@ -163,11 +193,16 @@ class NativeSpool:
         """Give one review pass exclusive use of this spool."""
         with self._locked() as directory:
             try:
-                fd = os.open(".owner", os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, 0o600, dir_fd=directory)
+                fd = _open_record(directory, ".owner", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             except FileExistsError as exc:
                 raise ValueError("native review spool was already reserved by a pass") from exc
-            os.close(fd)
-            os.fsync(directory)
+            try:
+                if platform.WINDOWS:
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            if not platform.WINDOWS:
+                os.fsync(directory)
 
     def read(self, request_id):
         with self._locked() as directory:
@@ -175,7 +210,8 @@ class NativeSpool:
 
     def records(self):
         with self._locked() as directory:
-            ids = sorted(name[:-5] for name in os.listdir(directory)
+            entries = platform.list_directory(directory) if platform.WINDOWS else os.listdir(directory)
+            ids = sorted(name[:-5] for name in entries
                          if name.endswith(".json") and REQUEST_ID.fullmatch(name[:-5]))
             return [self._read(directory, request_id) for request_id in ids]
 
@@ -282,11 +318,20 @@ def command(argv):
     args = parser.parse_args(argv[1:])
     try:
         if action == "native-create":
-            parent = (Path(tempfile.gettempdir()) / f"xreview-native-{os.geteuid()}" if args.temp
-                      else Path.home() / ".local/state/xreview/native")
-            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            NativeSpool(parent)
-            print(tempfile.mkdtemp(prefix="pass-", dir=parent))
+            identity = platform.user_identity() if platform.WINDOWS else os.geteuid()
+            temp = Path(tempfile.gettempdir())
+            home = Path.home()
+            if platform.WINDOWS:
+                temp, home = temp.resolve(), home.resolve()
+            parent = (temp / f"xreview-native-{identity}" if args.temp
+                      else home / ".local/state/xreview/native")
+            if platform.WINDOWS:
+                platform.private_mkdir(parent)
+                print(platform.private_tempdir(parent, "pass-"))
+            else:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                NativeSpool(parent)
+                print(tempfile.mkdtemp(prefix="pass-", dir=parent))
             return 0
         spool = NativeSpool(args.spool)
         if action == "native-status":

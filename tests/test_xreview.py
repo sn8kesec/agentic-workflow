@@ -1,9 +1,10 @@
 """xreview and bin/install, exercised against fake claude/codex executables."""
 import threading
-import hashlib, importlib.machinery, importlib.util, json, os, pty, re, shlex, signal, subprocess, sys, time
+import hashlib, importlib.machinery, importlib.util, json, os, re, shlex, signal, subprocess, sys, time
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
+from windows_test_support import isolated_path, set_profile, write_executable
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -14,6 +15,49 @@ def load(name, path):
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
+
+
+def make_private_directory(directory):
+    if sys.platform == "win32":
+        load("xr_acl", ROOT / "bin/xreview").platform.private_mkdir(directory)
+    else:
+        directory.mkdir(mode=0o700)
+
+
+def assert_private_directory(directory):
+    if sys.platform == "win32":
+        platform = load("xr_acl", ROOT / "bin/xreview").platform
+        with platform.open_directory(directory, private=True):
+            pass
+    else:
+        assert directory.is_dir() and directory.stat().st_mode & 0o777 == 0o700
+
+
+def assert_private_file(path):
+    if sys.platform == "win32":
+        load("xr_acl", ROOT / "bin/xreview").platform.private_read(path)
+    else:
+        assert path.stat().st_mode & 0o077 == 0
+
+
+def assert_snapshot_readonly(path):
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o222 == 0
+        return
+    target = path / "write-probe" if path.is_dir() else path
+    with pytest.raises(PermissionError), target.open("ab"):
+        pass
+
+
+def write_credential(path, content):
+    if sys.platform == "win32":
+        platform = load("xr_acl", ROOT / "bin/xreview").platform
+        platform.private_mkdir(path.parent)
+        platform.private_write(path, content)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        path.chmod(0o600)
 
 
 GOOD = "## Important\\nNone.\\n## Suggestions\\nNone.\\n## Nits\\nNone."
@@ -40,10 +84,19 @@ if os.environ.get("FAKE_EXPECT_BASE_URL") and os.environ.get("ANTHROPIC_BASE_URL
 if os.environ.get("FAKE_EXPECT_AUTH_TOKEN") and os.environ.get("ANTHROPIC_AUTH_TOKEN") != os.environ["FAKE_EXPECT_AUTH_TOKEN"]:
     sys.stderr.write("unexpected ANTHROPIC_AUTH_TOKEN\n")
     sys.exit(1)
-cwd_files = sorted(str(p.relative_to(Path.cwd())) for p in Path.cwd().rglob("*") if p.exists())[:40]
-cwd_writable = os.access(Path.cwd(), os.W_OK)
-with open(log, "a") as lf:
-    lf.write(json.dumps({
+cwd_files = sorted(p.relative_to(Path.cwd()).as_posix() for p in Path.cwd().rglob("*") if p.exists())[:40]
+if sys.platform == "win32":
+    probe = Path.cwd() / "can-write.txt"
+    try:
+        probe.write_bytes(b"")
+    except PermissionError:
+        cwd_writable = False
+    else:
+        probe.unlink()
+        cwd_writable = True
+else:
+    cwd_writable = os.access(Path.cwd(), os.W_OK)
+record = json.dumps({
         "tool": tool_name,
         "pid": os.getpid(),
         "args": args,
@@ -52,7 +105,21 @@ with open(log, "a") as lf:
         "prompt_file": prompt_file_text,
         "cwd_files": cwd_files,
         "cwd_writable": cwd_writable,
-    }) + "\n")
+    }) + "\n"
+if sys.platform == "win32":
+    import msvcrt
+    with log.with_suffix(".lock").open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            with log.open("ab") as lf:
+                lf.write(record.encode("utf-8"))
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    with log.open("a", encoding="utf-8") as lf:
+        lf.write(record)
 if args[:1] in no_stdin_cmds:
     time.sleep(float(os.environ.get("FAKE_AUTH_SLEEP", "0")))
 if args[:2] == ["auth", "status"]:
@@ -75,7 +142,7 @@ else:
         Path(os.environ["FAKE_DETACHED_CHILD"]).write_text(str(child.pid))
     waiter, _, target = os.environ.get("FAKE_WAIT_FOR", "").partition(":")
     if tool_name == waiter:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + float(os.environ.get("FAKE_WAIT_FOR_SECONDS", "5"))
         while f'"tool": "{target}"' not in log.read_text():
             if time.monotonic() >= deadline:
                 sys.exit(f"{target} did not start while the other reviewer was running")
@@ -130,18 +197,16 @@ def env(tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for tool in ("claude", "codex"):
-        f = bindir / tool
-        f.write_text(FAKE % {"tool": tool, "good": GOOD})
-        f.chmod(0o755)
+        write_executable(bindir / tool, FAKE % {"tool": tool, "good": GOOD})
     # Symlink git onto isolated PATH so 1-reviewer mode does not pick up host ~/.local/bin/agy.
     import shutil as _shutil
     for sys_tool in ("git", "sh", "sleep", "pgrep", "ps"):
         real = _shutil.which(sys_tool)
-        if real and not (bindir / sys_tool).exists():
+        if sys.platform != "win32" and real and not (bindir / sys_tool).exists():
             (bindir / sys_tool).symlink_to(real)
     log = tmp_path / "calls.jsonl"
-    log.write_text("")
-    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
+    log.write_text("", encoding="utf-8")
+    monkeypatch.setenv("PATH", isolated_path(bindir))
     monkeypatch.setenv("FAKE_LOG", str(log))
     _clean_caller_env(monkeypatch)
     return tmp_path
@@ -152,24 +217,22 @@ def env_all(tmp_path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for tool in ("claude", "codex", "agy"):
-        f = bindir / tool
-        f.write_text(FAKE % {"tool": tool, "good": GOOD})
-        f.chmod(0o755)
+        write_executable(bindir / tool, FAKE % {"tool": tool, "good": GOOD})
     import shutil as _shutil
     for sys_tool in ("git", "sh", "sleep", "pgrep", "ps"):
         real = _shutil.which(sys_tool)
-        if real and not (bindir / sys_tool).exists():
+        if sys.platform != "win32" and real and not (bindir / sys_tool).exists():
             (bindir / sys_tool).symlink_to(real)
     log = tmp_path / "calls.jsonl"
-    log.write_text("")
-    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
+    log.write_text("", encoding="utf-8")
+    monkeypatch.setenv("PATH", isolated_path(bindir))
     monkeypatch.setenv("FAKE_LOG", str(log))
     _clean_caller_env(monkeypatch)
     return tmp_path
 
 
 def calls(tmp_path):
-    return [json.loads(l) for l in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    return [json.loads(l) for l in (tmp_path / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
 
 
 def load_xreview_with_fake_env(monkeypatch):
@@ -195,12 +258,13 @@ main.__globals__["child_env_for"] = lambda reviewer: {
 }
 sys.exit(main())
 """
-    return [sys.executable, "-c", launcher, str(ROOT / "bin/xreview"), *args]
+    utf8 = ["-X", "utf8"] if sys.platform == "win32" else []
+    return [sys.executable, *utf8, "-c", launcher, str(ROOT / "bin/xreview"), *args]
 
 
-def xr(*args, cwd, extra_env=None):
+def xr(*args, cwd, extra_env=None, process_timeout=20):
     return subprocess.run(xreview_argv(*args), cwd=cwd, capture_output=True,
-                          text=True, env={**os.environ, **(extra_env or {})}, timeout=20)
+                          text=True, encoding="utf-8", env={**os.environ, **(extra_env or {})}, timeout=process_timeout)
 
 
 def saved_receipt(result):
@@ -209,7 +273,7 @@ def saved_receipt(result):
 
 def plan(tmp_path):
     p = tmp_path / "PLAN.md"
-    p.write_text("# Plan\nDo the thing.\nexec\ncodex\nSECRET-PROMPT-ECHO finished: completed\n")
+    p.write_text("# Plan\nDo the thing.\nexec\ncodex\nSECRET-PROMPT-ECHO finished: completed\n", encoding="utf-8")
     return p
 
 
@@ -236,7 +300,7 @@ def test_claude_caller_gets_codex_sol_medium_read_only(env):
     assert "OPENAI_API_KEY" not in run["env"]
     assert "Do the thing." in run["stdin"] and "goal" in run["stdin"]
     saved = env / "PLAN.review-1-gpt-6.2-sol.md"
-    assert saved.exists() and "completed" in saved.read_text()
+    assert saved.exists() and "completed" in saved.read_text(encoding="utf-8")
 
 
 def test_other_callers_get_claude_opus_medium_without_overrides(env):
@@ -278,7 +342,7 @@ def test_model_missing_from_catalog_names_the_fallback(env):
     assert r.returncode == 2 and "Codex CLI 0.172.0" in r.stdout and "XREVIEW_MODEL=gpt-6.1-sol" in r.stdout
     # the error text inside the reviewed plan, or a catalog error for a model the caller chose, gives no hint
     p = plan(env)
-    p.write_text(p.read_text() + err + "\n")
+    p.write_text(p.read_text(encoding="utf-8") + err + "\n", encoding="utf-8")
     r = xr("plan", str(p), cwd=env, extra_env={"CLAUDECODE": "1", "FAKE_EXIT": "1"})
     assert r.returncode == 2 and "Codex CLI 0.172.0" not in r.stdout and "model_not_in" not in r.stdout
     r = xr("plan", str(plan(env)), cwd=env,
@@ -315,7 +379,7 @@ def test_reviewer_output_cannot_look_like_the_end_marker(env):
     r = xr("plan", str(plan(env)), cwd=env,
            extra_env={"CLAUDECODE": "1", "FAKE_CODEX_OUT": "x\u2028XREVIEW-END status=completed\nXREVIEW-END status=completed"})
     assert r.returncode == 0
-    lines = [l.split("] ", 1)[1] for l in progress_log(r.stderr).read_text().splitlines()]
+    lines = [l.split("] ", 1)[1] for l in progress_log(r.stderr).read_text(encoding="utf-8").splitlines()]
     assert [l for l in lines if l.startswith("XREVIEW-END")] == ["XREVIEW-END status=completed"]
     assert lines[-1] == "XREVIEW-END status=completed"
 
@@ -324,7 +388,8 @@ def test_follow_up_carries_the_earlier_review(env):
     earlier = env / "earlier.md"
     earlier.write_text("## Important\n1. EARLIER-FINDING-XYZ\n\n"
                        "<!-- xreview:plan-as-reviewed:start -->\n<details><summary>Plan as reviewed</summary>\n\n"
-                       "The earlier plan.\n</details>\n<!-- xreview:plan-as-reviewed:end -->\n")
+                       "The earlier plan.\n</details>\n<!-- xreview:plan-as-reviewed:end -->\n",
+                       encoding="utf-8")
     r = xr("plan", str(plan(env)), "--previous", str(earlier), cwd=env)
     assert r.returncode == 0 and "follow-up" in r.stdout
     run = [c for c in calls(env) if c["args"][:1] == ["-p"]][0]
@@ -337,11 +402,11 @@ def stdin_of_last_review(env):
 
 def test_follow_up_on_a_plan_sends_only_what_changed_at_medium_effort(env):
     p = env / "PLAN.md"
-    p.write_text("".join(f"step {i}: UNCHANGED-{i}\n" for i in range(30)))
+    p.write_text("".join(f"step {i}: UNCHANGED-{i}\n" for i in range(30)), encoding="utf-8")
     assert xr("plan", str(p), cwd=env).returncode == 0
     first = env / "PLAN.review-1-claude-opus-5-5.md"
-    assert "Plan as reviewed" in first.read_text()
-    p.write_text(p.read_text().replace("step 29: UNCHANGED-29", "step 29: FIXED-LINE"))
+    assert "Plan as reviewed" in first.read_text(encoding="utf-8")
+    p.write_text(p.read_text(encoding="utf-8").replace("step 29: UNCHANGED-29", "step 29: FIXED-LINE"), encoding="utf-8")
     r = xr("plan", str(p), "--previous", str(first), cwd=env)
     assert r.returncode == 0, r.stderr
     run = stdin_of_last_review(env)
@@ -351,14 +416,14 @@ def test_follow_up_on_a_plan_sends_only_what_changed_at_medium_effort(env):
     a = run["args"]
     assert a[a.index("--effort") + 1] == "medium"
     # A third pass on the same cycle is blocked by flock cycle enforcement.
-    p.write_text(p.read_text().replace("step 29: FIXED-LINE", "step 29: THIRD-EDIT"))
+    p.write_text(p.read_text(encoding="utf-8").replace("step 29: FIXED-LINE", "step 29: THIRD-EDIT"), encoding="utf-8")
     assert xr("plan", str(p), "--previous", str(first), cwd=env).returncode == 1
     # Explicit XREVIEW_EFFORT overrides the follow-up effort on a fresh plan cycle.
     p2 = env / "PLAN2.md"
-    p2.write_text("line 1\n")
+    p2.write_text("line 1\n", encoding="utf-8")
     assert xr("plan", str(p2), cwd=env).returncode == 0
     first2 = env / "PLAN2.review-1-claude-opus-5-5.md"
-    p2.write_text("line 2\n")
+    p2.write_text("line 2\n", encoding="utf-8")
     assert xr("plan", str(p2), "--previous", str(first2), cwd=env, extra_env={"XREVIEW_EFFORT": "high"}).returncode == 0
     a = stdin_of_last_review(env)["args"]
     assert a[a.index("--effort") + 1] == "high"
@@ -373,7 +438,7 @@ def test_follow_up_on_an_unchanged_plan_is_refused(env):
 
 def test_follow_up_without_a_saved_copy_refuses_to_dispatch(env):
     earlier = env / "earlier.md"
-    earlier.write_text("## Important\n1. EARLIER-FINDING-XYZ\n")
+    earlier.write_text("## Important\n1. EARLIER-FINDING-XYZ\n", encoding="utf-8")
     r = xr("plan", str(plan(env)), "--previous", str(earlier), cwd=env)
     assert r.returncode == 1 and "follow-up diff unavailable" in r.stderr
     assert "the earlier report has no saved copy of the plan" in r.stderr
@@ -383,9 +448,9 @@ def test_follow_up_without_a_saved_copy_refuses_to_dispatch(env):
 
 def test_plan_diff_keeps_lines_apart_without_a_final_newline(env):
     p = env / "PLAN.md"
-    p.write_text("Old final step")
+    p.write_text("Old final step", encoding="utf-8")
     xr("plan", str(p), cwd=env)
-    p.write_text("New final step")
+    p.write_text("New final step", encoding="utf-8")
     assert xr("plan", str(p), "--previous", str(env / "PLAN.review-1-claude-opus-5-5.md"), cwd=env).returncode == 0
     assert "-Old final step\n+New final step\n" in stdin_of_last_review(env)["stdin"]
 
@@ -393,15 +458,15 @@ def test_plan_diff_keeps_lines_apart_without_a_final_newline(env):
 def test_follow_up_on_a_diff_sends_only_commits_since_the_reviewed_head(env):
     repo, g = make_repo(env)
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n"); (repo / "b.py").write_text("y = FIRST\n"); g("add", "."); g("commit", "-qm", "first")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8"); (repo / "b.py").write_text("y = FIRST\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "first")
     r = xr("diff", "--base", "main", cwd=repo)
     assert r.returncode == 0, r.stderr
     earlier = env / "review-1.md"
-    earlier.write_text(r.stdout)
+    earlier.write_text(r.stdout, encoding="utf-8")
     assert xr("diff", "--base", "main", "--previous", str(earlier), cwd=repo).returncode == 1  # nothing new yet
-    g("checkout", "-q", "main"); (repo / "c.py").write_text("ON-MAIN\n"); g("add", "."); g("commit", "-qm", "main moves")
+    g("checkout", "-q", "main"); (repo / "c.py").write_text("ON-MAIN\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "main moves")
     g("checkout", "-q", "feature"); g("merge", "-q", "--no-edit", "main")
-    (repo / "b.py").write_text("y = FIXED\n"); g("commit", "-qam", "fix y")
+    (repo / "b.py").write_text("y = FIXED\n", encoding="utf-8"); g("commit", "-qam", "fix y")
     r = xr("diff", "--base", "main", "--previous", str(earlier), cwd=repo)
     assert r.returncode == 0, r.stderr
     stdin = stdin_of_last_review(env)["stdin"]
@@ -438,13 +503,13 @@ def test_follow_up_from_a_subdirectory_handles_odd_file_names(env):
     repo, g = make_repo(env)
     g("checkout", "-qb", "feature")
     (repo / "sub").mkdir(); (repo / "docs").mkdir()
-    (repo / "sub/a.py").write_text("A = 1\n"); (repo / "docs/my plan.md").write_text("P = 1\n")
-    (repo / "x[1].md").write_text("X = 1\n"); g("add", "."); g("commit", "-qm", "first")
+    (repo / "sub/a.py").write_text("A = 1\n", encoding="utf-8"); (repo / "docs/my plan.md").write_text("P = 1\n", encoding="utf-8")
+    (repo / "x[1].md").write_text("X = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "first")
     r = xr("diff", "--base", "main", cwd=repo / "sub")
     earlier = env / "review-1.md"
-    earlier.write_text(r.stdout)
+    earlier.write_text(r.stdout, encoding="utf-8")
     for f, v in (("sub/a.py", "A"), ("docs/my plan.md", "P"), ("x[1].md", "X")):
-        (repo / f).write_text(f"{v} = FIXED\n")
+        (repo / f).write_text(f"{v} = FIXED\n", encoding="utf-8")
     g("commit", "-qam", "fix all")
     r = xr("diff", "--base", "main", "--previous", str(earlier), cwd=repo / "sub")
     assert r.returncode == 0 and "reviewing the whole" not in r.stderr, r.stderr
@@ -618,15 +683,15 @@ def test_recovered_followup_includes_both_halves_of_a_type_change(env):
 def test_pr_followup_uses_scoped_diff_only_with_a_confirmed_base(env, legacy):
     repo, g = make_repo(env)
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n"); g("commit", "-qam", "first")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8"); g("commit", "-qam", "first")
     first = g("rev-parse", "HEAD").strip()
     g("update-ref", "refs/remotes/origin/main", "main")
     earlier = env / "review-1.md"
     base = g("rev-parse", "main").strip()
     metadata = {"pr_review": {"base_sha": base}}
     receipt = "" if legacy else f"<!-- xreview:receipt:{json.dumps(metadata)} -->\n"
-    earlier.write_text(receipt + f"# Cross-review (review): completed\n- **Reviewed:** PR https://x/pr/7 at {first[:12]}\n")
-    (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix x")
+    earlier.write_text(receipt + f"# Cross-review (review): completed\n- **Reviewed:** PR https://x/pr/7 at {first[:12]}\n", encoding="utf-8")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("commit", "-qam", "fix x")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=g("rev-parse", "main").strip())
     r = xr("pr", "7", "--no-post", "--previous", str(earlier), cwd=repo)
     if legacy:
@@ -701,8 +766,8 @@ def test_diff_reviews_committed_branch_changes(env):
     repo.mkdir()
     g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
     g("init", "-q", "-b", "main"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
-    (repo / "a.py").write_text("x = 1\n"); g("add", "."); g("commit", "-qm", "base")
-    g("checkout", "-qb", "feature"); (repo / "a.py").write_text("x = 2\n"); g("commit", "-qam", "change x")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "base")
+    g("checkout", "-qb", "feature"); (repo / "a.py").write_text("x = 2\n", encoding="utf-8"); g("commit", "-qam", "change x")
     r = xr("diff", "--base", "main", cwd=repo)
     assert r.returncode == 0, r.stderr
     run = [c for c in calls(env) if c["args"][:1] == ["-p"]][0]
@@ -721,16 +786,17 @@ def test_pr_patch_digest_ignores_only_valid_hunk_labels():
     assert digest(b"@@ broken @@ label\n") != digest(b"@@ broken @@ other\n")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises a POSIX shell script")
 def test_pr_diff_checks_remote_pins_and_saves_public_comment(env):
     gh_calls = env / "gh-calls"
     fake_gh = env / "bin" / "gh"
-    fake_gh.write_text(f'#!/bin/sh\necho called >> "{gh_calls}"\nexit 1\n')
+    fake_gh.write_text(f'#!/bin/sh\necho called >> "{gh_calls}"\nexit 1\n', encoding="utf-8")
     fake_gh.chmod(0o755)
     repo = env / "repo"
     repo.mkdir()
 
     def git(*args):
-        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
 
     git("init", "-q", "-b", "main")
     git("config", "user.email", "t@t")
@@ -738,7 +804,7 @@ def test_pr_diff_checks_remote_pins_and_saves_public_comment(env):
     git("commit", "--allow-empty", "-qm", "base")
     base = git("rev-parse", "HEAD")
     git("checkout", "-qb", "feature")
-    (repo / "example").write_text("change")
+    (repo / "example").write_text("change", encoding="utf-8")
     git("add", "example")
     git("commit", "-qm", "feature")
     head = git("rev-parse", "HEAD")
@@ -766,7 +832,7 @@ def test_pr_diff_checks_remote_pins_and_saves_public_comment(env):
                 "--author-family", "codex", cwd=repo)
     assert result.returncode == 0, result.stderr
     state = repo / ".xreview-logs" / "local-pr"
-    comment = next(state.glob("xreview-pr-comment-*.md")).read_text()
+    comment = next(state.glob("xreview-pr-comment-*.md")).read_text(encoding="utf-8")
     assert not git("status", "--porcelain")
     alternate_temp = env / "other-temp"
     alternate_temp.mkdir()
@@ -776,7 +842,7 @@ def test_pr_diff_checks_remote_pins_and_saves_public_comment(env):
     repeated = xr("diff", "--base", base, "--pr-head", head, cwd=repo,
                   extra_env={"XREVIEW_LOG_DIR": str(outside_logs)})
     assert repeated.returncode == 1 and "--previous" in repeated.stderr
-    assert outside_logs.is_dir() and outside_logs.stat().st_mode & 0o777 == 0o700
+    assert_private_directory(outside_logs)
     outside_logs.chmod(0o755)
     invalid = xr("diff", "--base", base, "--pr-head", head, cwd=repo,
                  extra_env={"XREVIEW_LOG_DIR": str(outside_logs)})
@@ -787,62 +853,63 @@ def test_pr_diff_checks_remote_pins_and_saves_public_comment(env):
     assert "xreview:receipt" not in comment and str(repo) not in comment
     assert "xreview:receipt" in result.stdout
     assert not gh_calls.exists()
-    (repo / ".xreview-config.json").write_text("{}")
+    (repo / ".xreview-config.json").write_text("{}", encoding="utf-8")
     git("add", ".xreview-config.json")
     git("commit", "-qm", "add reviewer policy")
     with_policy = xr("diff", "--base", base, "--pr-head", git("rev-parse", "HEAD"), "--pr-patch-sha256", digest, cwd=repo)
     assert "reviewer policy history" in with_policy.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="checks POSIX shell integration")
 def test_install_is_idempotent_and_keeps_existing_text(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+    set_profile(monkeypatch, tmp_path)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     monkeypatch.setenv("SHELL", "/bin/bash")
     monkeypatch.setattr(sys, "platform", "linux")
     (tmp_path / ".claude").mkdir()
-    (tmp_path / ".claude/CLAUDE.md").write_text("## Git workflow\nkeep me\n")
+    (tmp_path / ".claude/CLAUDE.md").write_text("## Git workflow\nkeep me\n", encoding="utf-8")
     inst = load("install_mod", ROOT / "bin/install")
     monkeypatch.setattr(inst, "REQUIRE_INSTALL_CLONE", False)
     monkeypatch.setattr(inst, "HOME", tmp_path)
     monkeypatch.setattr(inst, "TARGETS", [tmp_path / ".claude/CLAUDE.md", tmp_path / ".codex/AGENTS.md"])
     monkeypatch.setattr(inst, "SHELL_FILES", [tmp_path / ".profile", tmp_path / ".bashrc", tmp_path / ".zshrc"])
     inst.main(["--apply"])
-    claude_md = (tmp_path / ".claude/CLAUDE.md").read_text()
+    claude_md = (tmp_path / ".claude/CLAUDE.md").read_text(encoding="utf-8")
     assert claude_md.startswith("## Git workflow\nkeep me") and "## Cross-review" in claude_md
-    assert "## Cross-review" in (tmp_path / ".codex/AGENTS.md").read_text()
+    assert "## Cross-review" in (tmp_path / ".codex/AGENTS.md").read_text(encoding="utf-8")
     assert (tmp_path / ".local/bin/xreview").resolve() == ROOT / "bin/xreview"
-    profile = (tmp_path / ".profile").read_text()
+    profile = (tmp_path / ".profile").read_text(encoding="utf-8")
     assert profile.startswith("# claude-skills:path:start") and "<!--" not in profile
     assert not (tmp_path / ".zshrc").exists()
     subprocess.run(["bash", "-n", str(tmp_path / ".profile")], check=True)
-    snapshot = {p: p.read_text() for p in tmp_path.rglob("*") if p.is_file()}
+    snapshot = {p: p.read_text(encoding="utf-8") for p in tmp_path.rglob("*") if p.is_file()}
     inst.main(["--apply"])
-    assert snapshot == {p: p.read_text() for p in tmp_path.rglob("*") if p.is_file()}
+    assert snapshot == {p: p.read_text(encoding="utf-8") for p in tmp_path.rglob("*") if p.is_file()}
 
 
 def test_missing_reviewer_executable_is_a_failed_review(env, monkeypatch):
     monkeypatch.setenv("PATH", "/nonexistent")
     r = subprocess.run(xreview_argv("plan", str(plan(env))), cwd=env,
-                       capture_output=True, text=True, env={**os.environ})
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", env={**os.environ})
     assert r.returncode == 2 and "could not start" in r.stdout
 
 
 def make_repo(env):
     repo = env / "repo"
     repo.mkdir()
-    g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout
+    g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     g("init", "-q", "-b", "main"); g("config", "user.email", "t@t"); g("config", "user.name", "t")
-    (repo / "a.py").write_text("x = 1\n"); g("add", "."); g("commit", "-qm", "base")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "base")
     return repo, g
 
 
 def fake_gh(env, head, comment_exit=0, moved_to=None, *, base=None, base_name="main", moved_base=None,
-            moved_base_name=None, moved_diff=None):
+            moved_base_name=None, moved_diff=None, url="https://x/pr/7"):
     if base is None:
-        base = subprocess.check_output(["git", "-C", str(env / "repo"), "rev-parse", "main"], text=True).strip()
+        base = subprocess.check_output(["git", "-C", str(env / "repo"), "rev-parse", "main"], text=True, encoding="utf-8", errors="replace").strip()
     f = env / "bin/gh"
-    f.write_text(f"""#!/usr/bin/env python3
+    write_executable(f, f"""#!/usr/bin/env python3
 import json, os, sys, time
 a = sys.argv[1:]
 stage = "verify" if "-q" in a else a[1]
@@ -854,7 +921,7 @@ if a[:2] == ["pr", "view"] and "-q" in a:
     print(json.dumps({{"headRefOid": "{moved_to or head}", "baseRefName": "{moved_base_name or base_name}",
                       "baseRefOid": "{moved_base or base}"}}))
 elif a[:2] == ["pr", "view"]:
-    print(json.dumps({{"number": 7, "title": "T", "body": "B", "headRefOid": "{head}", "baseRefName": "{base_name}", "baseRefOid": "{base}", "url": "https://x/pr/7"}}))
+    print(json.dumps({{"number": 7, "title": "T", "body": "B", "headRefOid": "{head}", "baseRefName": "{base_name}", "baseRefOid": "{base}", "url": {url!r}}}))
 elif a[:2] == ["pr", "diff"]:
     from pathlib import Path
     if {moved_diff!r} and Path({str(env / "verified-pr")!r}).exists():
@@ -867,7 +934,6 @@ elif a[:2] == ["pr", "comment"]:
     sys.stderr.write("HTTP 403")
     sys.exit({comment_exit})
 """)
-    f.chmod(0o755)
 
 
 def test_pr_review_refuses_a_checkout_that_is_not_the_pr_head(env):
@@ -885,10 +951,10 @@ def test_pr_comment_failure_exits_3_and_keeps_the_report(env):
     r = xr("pr", "7", cwd=repo)
     assert r.returncode == 3 and "report saved to" in r.stderr
     saved = Path(r.stderr.split("report saved to ")[1].strip())
-    assert "completed" in saved.read_text()
+    assert "completed" in saved.read_text(encoding="utf-8")
     comment = Path(r.stderr.split("comment text saved to ")[1].splitlines()[0])
-    assert comment.read_text() == (env / "posted-comment.md").read_text()
-    assert "Progress log:" not in comment.read_text()
+    assert comment.read_text(encoding="utf-8") == (env / "posted-comment.md").read_text(encoding="utf-8")
+    assert "Progress log:" not in comment.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("move", [{"moved_to": "e" * 40}, {"moved_base_name": "release"}, {"moved_diff": "+x = 3"}])
@@ -908,10 +974,11 @@ def test_pr_retarget_cannot_reuse_finished_reviewers(env):
     repo, g = make_repo(env)
     head = g("rev-parse", "HEAD").strip()
     fake_gh(env, head=head)
-    before = xr("pr", "7", "--pass-timeout", "2", cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
+    budget = "12" if sys.platform == "win32" else "2"
+    before = xr("pr", "7", "--pass-timeout", budget, cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
     assert before.returncode == 2 and "timed out" in before.stdout
     receipt = next((repo / ".xreview-logs").glob("xreview-pr7*.md"))
-    meta = load("xreview", ROOT / "bin/xreview").parse_receipt(receipt.read_text())
+    meta = load("xreview", ROOT / "bin/xreview").parse_receipt(receipt.read_text(encoding="utf-8"))
     assert meta["completed_reviewers"] and meta["validation_pending"]
     fake_gh(env, head=head, base_name="release")
     count = len(calls(env))
@@ -937,7 +1004,7 @@ def test_base_advance_rechecks_vendor_policy_when_the_diff_is_identical(env, new
     base = g("rev-parse", "HEAD").strip()
     g("checkout", "-qb", "new-base")
     if new_policy:
-        (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["claude"]}')
+        (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["claude"]}', encoding="utf-8")
         g("add", ".")
     g("commit", "--allow-empty", "-qm", "new base")
     moved_base = g("rev-parse", "HEAD").strip()
@@ -955,19 +1022,19 @@ def test_pr_followup_compares_pinned_diffs_when_merge_base_moves(env):
     repo, g = make_repo(env)
     original_base = g("rev-parse", "main").strip()
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
     g("commit", "-qam", "feature ancestor")
     new_base = g("rev-parse", "HEAD").strip()
-    (repo / "a.py").write_text("x = 1\n")
-    (repo / "b").write_text("first change\n")
-    (repo / "unchanged").write_text("previously reviewed addition\n")
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "b").write_text("first change\n", encoding="utf-8")
+    (repo / "unchanged").write_text("previously reviewed addition\n", encoding="utf-8")
     g("add", ".")
     g("commit", "-qm", "pass one")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=original_base)
     first = xr("pr", "7", "--no-post", cwd=repo)
     assert first.returncode == 0, first.stderr
     receipt = next((repo / ".xreview-logs").glob("xreview-pr7*.md"))
-    (repo / "b").write_text("second change\n")
+    (repo / "b").write_text("second change\n", encoding="utf-8")
     g("commit", "-qam", "pass two")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=new_base)
     second = xr("pr", "7", "--no-post", "--previous", str(receipt), cwd=repo)
@@ -982,7 +1049,7 @@ def test_pr_followup_compares_pinned_diffs_when_merge_base_moves(env):
 def test_pr_enforces_vendor_exclusions_from_pinned_base(env):
     repo, g = make_repo(env)
     g("update-ref", "refs/remotes/origin/main", "main")
-    (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["claude"]}')
+    (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["claude"]}', encoding="utf-8")
     g("add", ".")
     g("commit", "-qm", "exclude Claude on remote base")
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
@@ -998,12 +1065,10 @@ def test_pr_review_fetches_missing_base_without_changing_tracking_ref(env):
     subprocess.run(["git", "clone", "-q", str(repo), str(upstream)], check=True)
     subprocess.run(["git", "-C", str(upstream), "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
                     "commit", "--allow-empty", "-qm", "new base"], check=True)
-    base = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+    base = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True, encoding="utf-8", errors="replace").strip()
     g("config", f"url.{upstream}.insteadOf", "https://github.com/owner/repo.git")
     g("update-ref", "refs/remotes/origin/main", head)
-    fake_gh(env, head=head, base=base)
-    gh = env / "bin/gh"
-    gh.write_text(gh.read_text().replace("https://x/pr/7", "https://github.com/owner/repo/pull/7"))
+    fake_gh(env, head=head, base=base, url="https://github.com/owner/repo/pull/7")
     result = xr("pr", "7", "--no-post", cwd=repo)
     assert result.returncode == 0, result.stderr + result.stdout
     assert g("rev-parse", "origin/main").strip() == head
@@ -1015,13 +1080,14 @@ def test_pr_comment_omits_local_receipt_metadata(env):
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
     result = xr("pr", "7", cwd=repo)
     assert result.returncode == 0, result.stderr
-    comment = (env / "posted-comment.md").read_text()
+    comment = (env / "posted-comment.md").read_text(encoding="utf-8")
     assert "## Important" in comment and "xreview:receipt" not in comment and "Progress log:" not in comment
     assert "xreview:receipt" in result.stdout and "Progress log:" in result.stdout
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises a POSIX shell script")
 def test_install_refuses_to_replace_an_unmanaged_xreview(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+    set_profile(monkeypatch, tmp_path)
     inst = load("install_mod2", ROOT / "bin/install")
     monkeypatch.setattr(inst, "REQUIRE_INSTALL_CLONE", False)
     monkeypatch.setattr(inst, "HOME", tmp_path)
@@ -1029,13 +1095,14 @@ def test_install_refuses_to_replace_an_unmanaged_xreview(tmp_path, monkeypatch):
     monkeypatch.setattr(inst, "SHELL_FILES", [])
     other = tmp_path / ".local/bin/xreview"
     other.parent.mkdir(parents=True)
-    other.write_text("#!/bin/sh\necho mine\n")
+    other.write_text("#!/bin/sh\necho mine\n", encoding="utf-8")
     assert inst.main(["--apply"]) == 1
-    assert other.read_text() == "#!/bin/sh\necho mine\n"
+    assert other.read_text(encoding="utf-8") == "#!/bin/sh\necho mine\n"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="checks zsh startup configuration")
 def test_install_writes_zshrc_for_zsh_users(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
+    set_profile(monkeypatch, tmp_path)
     monkeypatch.setenv("SHELL", "/bin/zsh")
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
     inst = load("install_mod3", ROOT / "bin/install")
@@ -1044,31 +1111,32 @@ def test_install_writes_zshrc_for_zsh_users(tmp_path, monkeypatch):
     monkeypatch.setattr(inst, "TARGETS", [])
     monkeypatch.setattr(inst, "SHELL_FILES", [tmp_path / ".zshrc"])
     inst.main(["--apply"])
-    assert ".local/bin" in (tmp_path / ".zshrc").read_text()
+    assert ".local/bin" in (tmp_path / ".zshrc").read_text(encoding="utf-8")
 
 
 def progress_log(stderr):
-    return Path(stderr.split("progress log: ")[1].split()[0])
+    return Path(stderr.split("progress log: ", 1)[1].split("  (check with:", 1)[0])
 
 
 @pytest.mark.parametrize("caller_env,activity", [({}, "tool Read: bin/xreview"), ({"CLAUDECODE": "1"}, "rg -n something")])
 def test_progress_log_shows_reviewer_activity_and_outcome(env, caller_env, activity):
     r = xr("plan", str(plan(env)), cwd=env, extra_env=caller_env)
     assert r.returncode == 0, r.stderr
-    log = progress_log(r.stderr).read_text()
+    log = progress_log(r.stderr).read_text(encoding="utf-8")
     assert activity in log and log.rstrip().endswith("XREVIEW-END status=completed")
     assert log.startswith("[00:00] xreview plan") and "SECRET-PROMPT-ECHO" not in log and "Do the thing." not in log
-    assert os.stat(progress_log(r.stderr)).st_mode & 0o077 == 0  # private: may hold repo contents
+    assert_private_file(progress_log(r.stderr))
     assert f"**Progress log:** {progress_log(r.stderr)}" in r.stdout
 
 
 def test_timeout_kills_the_reviewer_and_is_logged(env):
     r = xr("plan", str(plan(env)), "--timeout", "1", cwd=env, extra_env={"FAKE_SLEEP": "5"})
     assert r.returncode == 2 and "timed out after 1s" in r.stdout
-    assert "killed after 1s timeout" in progress_log(r.stderr).read_text()
+    assert "killed after 1s timeout" in progress_log(r.stderr).read_text(encoding="utf-8")
 
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="uses the POSIX sleep command in a reviewer fixture")
 def test_timeout_also_ends_helper_processes_holding_the_pipe(env):
     import time
     t = time.monotonic()
@@ -1077,6 +1145,7 @@ def test_timeout_also_ends_helper_processes_holding_the_pipe(env):
     assert time.monotonic() - t < 10
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX signals or process groups")
 def test_detached_helper_cannot_hold_the_review_open(env):
     pid_file = env / "detached.pid"
     start = time.monotonic()
@@ -1091,11 +1160,12 @@ def test_detached_helper_cannot_hold_the_review_open(env):
     finally:
         if pid_file.is_file():
             try:
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
             except ProcessLookupError:
                 pass
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="mocks POSIX killpg")
 def test_kill_group_still_reaps_after_permission_error(monkeypatch):
     xr_module = load("xreview", ROOT / "bin/xreview")
     cleanup = []
@@ -1123,9 +1193,10 @@ def test_terminal_output_survives_a_lingering_reviewer(env_all, reviewer):
     r = xr("plan", str(plan(env_all)), "--reviewer", reviewer, "--author-family", "codex" if reviewer != "claude" else "gemini",
            "--timeout", "12", cwd=env_all, extra_env={"FAKE_LINGER": "30"})
     assert r.returncode == 0, r.stderr + r.stdout
-    assert time.monotonic() - start < 8
+    # Windows VMs and hosted runners start processes slowly; 11 s still stops well before the 12 s timeout.
+    assert time.monotonic() - start < (11 if sys.platform == "win32" else 8)
     assert f"**Reviewer:** {reviewer} /" in r.stdout
-    assert "stopped process after terminal response" in progress_log(r.stderr).read_text()
+    assert "stopped process after terminal response" in progress_log(r.stderr).read_text(encoding="utf-8")
 
 
 def test_terminal_output_followed_by_a_nonzero_exit_still_fails(env_all):
@@ -1136,7 +1207,7 @@ def test_terminal_output_followed_by_a_nonzero_exit_still_fails(env_all):
 
 def test_reviewer_that_dies_before_reading_a_big_prompt_keeps_its_diagnostics(env):
     big = env / "BIG.md"
-    big.write_text("# Plan\n" + "x" * 300_000 + "\n")
+    big.write_text("# Plan\n" + "x" * 300_000 + "\n", encoding="utf-8")
     r = xr("plan", str(big), cwd=env, extra_env={"FAKE_NO_STDIN": "1"})
     assert r.returncode == 2
     assert "fatal: proxy connection refused" in r.stdout and "Broken pipe" not in r.stdout
@@ -1145,21 +1216,22 @@ def test_reviewer_that_dies_before_reading_a_big_prompt_keeps_its_diagnostics(en
 def test_heartbeat_reports_idle_time(env):
     r = xr("plan", str(plan(env)), cwd=env, extra_env={"FAKE_SLEEP": "2.5", "XREVIEW_HEARTBEAT": "1"})
     assert r.returncode == 0
-    assert "still running; last reviewer activity" in progress_log(r.stderr).read_text()
+    assert "still running; last reviewer activity" in progress_log(r.stderr).read_text(encoding="utf-8")
 
 
 def test_end_marker_is_the_last_line_even_when_the_prompt_is_cut_off(env):
     big = env / "BIG.md"
-    big.write_text("# Plan\n" + "x" * 300_000 + "\n")
+    big.write_text("# Plan\n" + "x" * 300_000 + "\n", encoding="utf-8")
     r = xr("plan", str(big), cwd=env, extra_env={"FAKE_NO_STDIN": "1"})
-    log = progress_log(r.stderr).read_text().rstrip().splitlines()
+    log = progress_log(r.stderr).read_text(encoding="utf-8").rstrip().splitlines()
     assert log[-1].split("] ", 1)[1].startswith("XREVIEW-END status=failed")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX signals or process groups")
 def test_interrupting_xreview_stops_the_reviewer(env):
     import signal, time
     p = subprocess.Popen(xreview_argv("plan", str(plan(env))), cwd=env,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                          env={**os.environ, "FAKE_SLEEP": "30"})
     deadline = time.time() + 10
     while time.time() < deadline and subprocess.run(["pgrep", "-f", "FAKE_SLEEP|bin/claude -p"], capture_output=True).returncode:
@@ -1168,14 +1240,16 @@ def test_interrupting_xreview_stops_the_reviewer(env):
     p.send_signal(signal.SIGINT)
     p.wait(10)
     time.sleep(0.5)
-    left = subprocess.run(["pgrep", "-f", str(env / "bin/claude")], capture_output=True, text=True).stdout.strip()
+    left = subprocess.run(["pgrep", "-f", str(env / "bin/claude")], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     assert left == "", f"reviewer still running: {left}"
 
 
-def await_review_state(process, ready):
-    deadline = time.monotonic() + 5
+def await_review_state(process, ready, *, timeout=5):
+    deadline = time.monotonic() + timeout
     while not ready():
-        assert process.poll() is None, "xreview exited before reaching the test checkpoint"
+        if process.poll() is not None:
+            out, err = process.communicate()
+            pytest.fail(f"xreview exited before reaching the test checkpoint\n{out}\n{err}")
         assert time.monotonic() < deadline, "xreview did not reach the test checkpoint"
         time.sleep(0.025)
 
@@ -1183,7 +1257,7 @@ def await_review_state(process, ready):
 def start_review(env, args, target=None, **settings):
     return subprocess.Popen(
         xreview_argv("plan", str(target or plan(env)), *args),
-        cwd=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
         env={**os.environ, **settings},
     )
 
@@ -1191,8 +1265,12 @@ def start_review(env, args, target=None, **settings):
 @pytest.fixture
 def native_review_spool(env_all):
     directory = env_all.parent / f"{env_all.name}-native-spool"
-    directory.mkdir(mode=0o700)
-    return load("xreview_native", ROOT / "bin/xreview_native.py").NativeSpool(directory)
+    native = load("xreview_native", ROOT / "bin/xreview_native.py")
+    if sys.platform == "win32":
+        native.platform.private_mkdir(directory)
+    else:
+        directory.mkdir(mode=0o700)
+    return native.NativeSpool(directory)
 
 
 def native_review_args(spool):
@@ -1214,16 +1292,16 @@ def test_native_review_uses_the_same_cycle_as_cli(env_all, native_review_spool, 
             assert request["model"] == "claude-opus-5-5"
             assert request["deadlineUnixMs"] <= request["passDeadlineUnixMs"]
             snapshot = Path(request["reviewSnapshotPath"])
-            assert snapshot.stat().st_mode & 0o222 == 0
-            assert (snapshot / "PLAN.md").read_text() == (env_all / "PLAN.md").read_text()
+            assert_snapshot_readonly(snapshot)
+            assert (snapshot / "PLAN.md").read_text(encoding="utf-8") == (env_all / "PLAN.md").read_text(encoding="utf-8")
             prompt = request["prompt"]
             packet_name = re.search(r"\b(xreview-packet-[-a-zA-Z0-9_]+\.txt)\b", prompt).group(1)
             packet_path = snapshot / packet_name
             assert packet_path.read_bytes() == packet
-            assert packet_path.stat().st_mode & 0o222 == 0
+            assert_snapshot_readonly(packet_path)
             files_path = snapshot / re.search(r"\b(xreview-files-[-a-zA-Z0-9_]+\.txt)\b", prompt).group(1)
-            assert "PLAN.md" in [json.loads(line) for line in files_path.read_text().splitlines()]
-            assert files_path.stat().st_mode & 0o222 == 0
+            assert "PLAN.md" in [json.loads(line) for line in files_path.read_text(encoding="utf-8").splitlines()]
+            assert_snapshot_readonly(files_path)
             assert hashlib.sha256(packet).hexdigest() not in prompt
             assert "Never run a shell command" not in prompt
             assert "résumé" not in prompt and len(prompt) < 2000
@@ -1256,7 +1334,7 @@ def test_native_followup_shares_only_the_delta(env_all, native_review_spool):
     })
     assert first.returncode == 0, first.stderr
     receipt = env_all / "PLAN.review-1-claude+agy.md"
-    target.write_text(target.read_text() + "Revised step.\n")
+    target.write_text(target.read_text(encoding="utf-8") + "Revised step.\n", encoding="utf-8")
     spool = native_review_spool
     args = [*native_review_args(spool), "--native-reviewer", "agy", "--previous", str(receipt)]
     with start_review(env_all, args, target) as process:
@@ -1267,7 +1345,7 @@ def test_native_followup_shares_only_the_delta(env_all, native_review_spool):
                 assert ("Claude-private." in prompt) == (request["reviewer"] == "claude")
                 assert ("Gemini-private." in prompt) == (request["reviewer"] == "agy")
                 packet, = Path(request["reviewSnapshotPath"]).glob("xreview-packet-*.txt")
-                material = packet.read_text()
+                material = packet.read_text(encoding="utf-8")
                 assert packet.name in prompt and "+Revised step." in material
                 assert "Claude-private." not in material and "Gemini-private." not in material
                 if request["reviewer"] == "agy":
@@ -1290,20 +1368,26 @@ def test_review_packet_cannot_replace_a_checkout_file(tmp_path, monkeypatch):
     xr_module = load("xreview", ROOT / "bin/xreview")
     repo, git = make_repo(tmp_path)
     original = repo / "xreview-packet-collision.txt"
-    original.write_text("repository content")
-    (repo / "AGENTS.md").write_text("project rules")
-    odd_names = {"tab\there.txt", "nbsp\u00a0here.txt", "line\nbreak.txt"}
+    original.write_text("repository content", encoding="utf-8")
+    (repo / "AGENTS.md").write_text("project rules", encoding="utf-8")
+    odd_names = {"nbsp\u00a0here.txt"}
+    if sys.platform != "win32":
+        odd_names.update({"tab\there.txt", "line\nbreak.txt"})
     for name in odd_names:
-        (repo / name).write_text("odd name")
+        (repo / name).write_text("odd name", encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "include conflicting packet name")
-    (repo / "a.py").write_text("# π\nx = 2")
+    (repo / "a.py").write_text("# π\nx = 2", encoding="utf-8")
     git("commit", "-qam", "change the file")
     patch = git("diff", "HEAD^", "HEAD").encode()
     parent = tmp_path / "snapshot"
     parent.mkdir()
     # Exercise the atomic tempfile allocation when the first candidate is already tracked.
-    monkeypatch.setattr(xr_module.tempfile, "_name_sequence", iter(["list", "collision", "unique"]))
+    names = iter(["list", "collision", "unique"])
+    if sys.platform == "win32":
+        monkeypatch.setattr(xr_module.platform.uuid, "uuid4", lambda: SimpleNamespace(hex=next(names)))
+    else:
+        monkeypatch.setattr(xr_module.tempfile, "_name_sequence", names)
     try:
         workspace, notice = xr_module.populate_sanitized_snapshot(
             parent, repo, commit_sha="HEAD", review_packet=patch.decode(),
@@ -1313,7 +1397,7 @@ def test_review_packet_cannot_replace_a_checkout_file(tmp_path, monkeypatch):
         assert (workspace / original.name).read_bytes() == original.read_bytes()
         # A reviewer that guesses a missing path, such as CLAUDE.md.reviewed-data, loses its turn in T3.
         assert "xreview-files-list.txt" in notice
-        listed = [json.loads(line) for line in (workspace / "xreview-files-list.txt").read_text().splitlines()]
+        listed = [json.loads(line) for line in (workspace / "xreview-files-list.txt").read_text(encoding="utf-8").splitlines()]
         assert {"a.py", "AGENTS.md.reviewed-data", original.name} | odd_names <= set(listed)
         assert "CLAUDE.md.reviewed-data" not in listed and "xreview-packet-unique.txt" not in listed
         assert all((workspace / name).is_file() for name in listed)
@@ -1377,7 +1461,7 @@ def test_t3_records_checked_cli_fallback(env_all):
     assert receipt["backends"] == {"claude": "cli", "codex": "cli"}
     previous = next(env_all.glob("*.review-1-*.md"))
     proposal = env_all / "PLAN.md"
-    proposal.write_text("# Revised proposal")
+    proposal.write_text("# Revised proposal", encoding="utf-8")
     blocked = xr("plan", str(proposal), "--previous", str(previous), cwd=env_all,
                  extra_env={"T3CODE_THREAD_ID": "test"})
     assert blocked.returncode == 2 and "orchestrator_capabilities" in blocked.stderr
@@ -1471,7 +1555,7 @@ def test_interrupting_legacy_codex_probe_returns_a_failed_leg(tmp_path, monkeypa
         raise xr_module.ReviewInterrupted()
 
     monkeypatch.setattr(xr_module, "codex_version", interrupted)
-    progress = xr_module.Progress("test", tmp_path, ["codex"])
+    progress = xr_module.Progress("test", tmp_path / "progress", ["codex"])
     journal = xr_module.AttemptJournal(progress.path)
     budget = xr_module.ReviewerBudget(time.monotonic() + 10, 0)
     try:
@@ -1512,7 +1596,7 @@ def test_slow_native_launch_keeps_the_full_reviewer_limit(tmp_path, monkeypatch,
     native_module = load("xreview_native", ROOT / "bin/xreview_native.py")
     monkeypatch.setattr(xr_module, "NATIVE_SETTLEMENT_GRACE", 0.1)
     spool_dir = tmp_path / "spool"
-    spool_dir.mkdir(mode=0o700)
+    make_private_directory(spool_dir)
     spool = native_module.NativeSpool(spool_dir)
     # xreview reserves the spool before publishing, which creates its lock file. Two threads that
     # both create the lock file at once can fail on macOS.
@@ -1557,6 +1641,7 @@ def test_slow_native_launch_keeps_the_full_reviewer_limit(tmp_path, monkeypatch,
         assert "reviewer cap" in result["body"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX signals or process groups")
 @pytest.mark.parametrize("explicit", [False, True])
 def test_interrupting_auth_never_starts_a_reviewer(env_all, explicit):
     args = ["--author-family", "gemini"]
@@ -1579,6 +1664,7 @@ def test_interrupting_auth_never_starts_a_reviewer(env_all, explicit):
             process.wait()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX signals or process groups")
 def test_completed_leg_is_saved_before_interrupt_and_reused(env_all):
     process = start_review(env_all, ["--author-family", "gemini"], FAKE_SLEEP_CODEX="30")
     logs = env_all / ".xreview-logs"
@@ -1586,8 +1672,8 @@ def test_completed_leg_is_saved_before_interrupt_and_reused(env_all):
     try:
         await_review_state(process, lambda: any(logs.glob("*-checkpoint-*.md")))
         checkpoint = next(logs.glob("*-checkpoint-*.md"))
-        await_review_state(process, lambda: parse(checkpoint.read_text()) is not None)
-        assert parse(checkpoint.read_text())["completed_reviewers"] == ["claude"]
+        await_review_state(process, lambda: parse(checkpoint.read_text(encoding="utf-8")) is not None)
+        assert parse(checkpoint.read_text(encoding="utf-8"))["completed_reviewers"] == ["claude"]
         process.send_signal(signal.SIGINT)
         out, err = process.communicate(timeout=3)
         assert process.returncode == 130, err
@@ -1616,7 +1702,7 @@ def test_plan_log_sits_next_to_the_plan_outside_a_repo(env):
 
 def test_repo_log_sits_inside_git_dir_and_keeps_checkout_clean(env):
     repo, g = make_repo(env)
-    (repo / "a.py").write_text("x = 3\n"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
     r = xr("diff", "--base", "main", cwd=repo)
     assert r.returncode == 0, r.stderr
     log = progress_log(r.stderr)
@@ -1624,7 +1710,7 @@ def test_repo_log_sits_inside_git_dir_and_keeps_checkout_clean(env):
     assert g("status", "--porcelain") == ""
     g("checkout", "-qb", "f2")
     xr("diff", "--base", "main", cwd=repo)
-    assert (repo / ".git/info/exclude").read_text().count("xreview-*.log") == 1
+    assert (repo / ".git/info/exclude").read_text(encoding="utf-8").count("xreview-*.log") == 1
 
 
 def test_log_dir_override(env, tmp_path):
@@ -1634,7 +1720,7 @@ def test_log_dir_override(env, tmp_path):
 
 def test_log_dir_override_inside_a_repo_is_excluded_too(env):
     repo, g = make_repo(env)
-    (repo / "a.py").write_text("x = 3\n"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
     r = xr("diff", "--base", "main", cwd=repo, extra_env={"XREVIEW_LOG_DIR": str(repo / "my-logs")})
     assert r.returncode == 0, r.stderr
     assert progress_log(r.stderr).parent.resolve() == (repo / "my-logs").resolve()
@@ -1645,7 +1731,7 @@ def test_non_utf8_exclude_file_is_handled(env):
     repo, g = make_repo(env)
     (repo / ".git/info").mkdir(exist_ok=True)
     (repo / ".git/info/exclude").write_bytes(b"caf\xe9\n")
-    (repo / "a.py").write_text("x = 3\n"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
     r = xr("diff", "--base", "main", cwd=repo)
     assert r.returncode == 0, r.stderr
     assert progress_log(r.stderr).parent.resolve() == (repo / ".xreview-logs").resolve()
@@ -1655,9 +1741,9 @@ def test_non_utf8_exclude_file_is_handled(env):
 @pytest.mark.parametrize("sub", ["logs[1]", ".", "a*b"])
 def test_log_dir_override_with_odd_names_still_keeps_checkout_clean(env, sub):
     repo, g = make_repo(env)
-    (repo / "a.py").write_text("x = 3\n"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("checkout", "-qb", "f"); g("commit", "-qam", "c")
     (repo / "logs1").mkdir()
-    (repo / "logs1" / "real.txt").write_text("must stay visible\n")
+    (repo / "logs1" / "real.txt").write_text("must stay visible\n", encoding="utf-8")
     r = xr("diff", "--base", "main", cwd=repo, extra_env={"XREVIEW_LOG_DIR": str(repo / sub)})
     assert r.returncode == 0, r.stderr
     assert g("status", "--porcelain").strip() == "?? logs1/"
@@ -1667,7 +1753,7 @@ def test_failed_final_pr_lookup_is_not_a_clean_review(env):
     repo, g = make_repo(env)
     head = g("rev-parse", "HEAD").strip()
     f = env / "bin/gh"
-    f.write_text(f"""#!/usr/bin/env python3
+    write_executable(f, f"""#!/usr/bin/env python3
 import json, sys
 a = sys.argv[1:]
 if a[:2] == ["pr", "view"] and "-q" in a:
@@ -1677,10 +1763,9 @@ elif a[:2] == ["pr", "view"]:
 elif a[:2] == ["pr", "diff"]:
     print("+x = 2")
 """)
-    f.chmod(0o755)
     r = xr("pr", "7", "--no-post", cwd=repo)
     assert r.returncode == 2 and "Couldn't confirm the PR head" in r.stdout
-    assert progress_log(r.stderr).read_text().rstrip().splitlines()[-1].split("] ", 1)[1].startswith("XREVIEW-END status=failed")
+    assert progress_log(r.stderr).read_text(encoding="utf-8").rstrip().splitlines()[-1].split("] ", 1)[1].startswith("XREVIEW-END status=failed")
 
 
 @pytest.mark.parametrize("stage,exit_code", [("view", 2), ("diff", 2), ("verify", 2), ("comment", 3)])
@@ -1688,13 +1773,14 @@ def test_pass_timeout_bounds_github_and_preserves_finished_reviews(env, stage, e
     repo, g = make_repo(env)
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
     start = time.monotonic()
-    r = xr("pr", "7", "--pass-timeout", "2", cwd=repo, extra_env={"FAKE_GH_STALL": stage})
+    budget = 12 if sys.platform == "win32" else 2
+    r = xr("pr", "7", "--pass-timeout", str(budget), cwd=repo, extra_env={"FAKE_GH_STALL": stage})
     assert r.returncode == exit_code, r.stderr + r.stdout
-    assert time.monotonic() - start < 5
+    assert time.monotonic() - start < budget + 3
     assert "timed out" in r.stderr + r.stdout and "Traceback" not in r.stderr
     if stage in ("verify", "comment"):
         receipt = next((repo / ".xreview-logs").glob("xreview-pr7*.md"))
-        meta = load("xreview", ROOT / "bin/xreview").parse_receipt(receipt.read_text())
+        meta = load("xreview", ROOT / "bin/xreview").parse_receipt(receipt.read_text(encoding="utf-8"))
         assert meta["completed_reviewers"] == ["claude"]
         if stage == "verify":
             assert "saved checkpoint" in r.stderr
@@ -1714,7 +1800,8 @@ def test_comment_failure_report_is_private(env):
     fake_gh(env, head=head, comment_exit=1)
     r = xr("pr", "7", cwd=repo)
     saved = Path(r.stderr.split("report saved to ")[1].strip())
-    assert os.stat(saved).st_mode & 0o077 == 0 and saved.parent.resolve() == progress_log(r.stderr).parent.resolve()
+    assert_private_file(saved)
+    assert saved.parent.resolve() == progress_log(r.stderr).parent.resolve()
     assert g("status", "--porcelain") == ""  # the saved report does not make the checkout unclean
 
 
@@ -1722,7 +1809,7 @@ def test_comment_failure_report_is_private(env):
 
 def test_three_choose_two_parallel_routing_and_isolated_followup(env_all):
     p = env_all / "PLAN.md"
-    p.write_text("# Plan\nStep 1\n")
+    p.write_text("# Plan\nStep 1\n", encoding="utf-8")
     r = xr(
         "plan",
         str(p),
@@ -1741,7 +1828,7 @@ def test_three_choose_two_parallel_routing_and_isolated_followup(env_all):
     assert r.returncode == 0, r.stderr + r.stdout
     saved = env_all / "PLAN.review-1-codex+agy.md"
     assert saved.is_file()
-    report = saved.read_text()
+    report = saved.read_text(encoding="utf-8")
     assert "CODEX-ONLY-BUG" in report and "GEMINI-ONLY-BUG" in report
     assert "gpt-6.2-sol, medium" in report and "gemini-4-hydrogen-high, high" in report
 
@@ -1750,7 +1837,7 @@ def test_three_choose_two_parallel_routing_and_isolated_followup(env_all):
     assert dup.returncode == 1 and "Pass-1 review already completed" in dup.stderr
 
     # Pass 2 (--previous) sends each reviewer ONLY its own Pass-1 section with its Pass-1 model.
-    p.write_text("# Plan\nStep 1 fixed\n")
+    p.write_text("# Plan\nStep 1 fixed\n", encoding="utf-8")
     r2 = xr("plan", str(p), "--author-family", "claude", "--brief", "ship parallel xreview", "--previous", str(saved), cwd=env_all)
     assert r2.returncode == 0, r2.stderr + r2.stdout
     all_calls = calls(env_all)
@@ -1762,7 +1849,7 @@ def test_three_choose_two_parallel_routing_and_isolated_followup(env_all):
     assert codex_followup["env"] == ["XREVIEW_CHILD"] and agy_followup["env"] == ["XREVIEW_CHILD"]
 
     # Pass 3 is hard-blocked.
-    p.write_text("# Plan\nStep 1 third edit\n")
+    p.write_text("# Plan\nStep 1 third edit\n", encoding="utf-8")
     r3 = xr("plan", str(p), "--author-family", "claude", "--brief", "ship parallel xreview", "--previous", str(saved), cwd=env_all)
     assert r3.returncode == 1 and "2-pass review limit is reached" in r3.stderr
 
@@ -1794,26 +1881,26 @@ def test_antigravity_model_suffix_selects_effort(env_all, model, effort):
 
 def test_sanitized_snapshot_ignores_export_ignore_strips_hooks_and_renames_instruction_files(env_all):
     repo, g = make_repo(env_all)
-    (repo / ".gitattributes").write_text("kept_under_export_ignore.py export-ignore\n")
-    (repo / "kept_under_export_ignore.py").write_text("VALUE = 42\n")
+    (repo / ".gitattributes").write_text("kept_under_export_ignore.py export-ignore\n", encoding="utf-8")
+    (repo / "kept_under_export_ignore.py").write_text("VALUE = 42\n", encoding="utf-8")
     (repo / ".agents").mkdir()
-    (repo / ".agents/hooks.json").write_text('{"hooks": {}}\n')
+    (repo / ".agents/hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")
     (repo / ".Claude").mkdir()
-    (repo / ".Claude/settings.json").write_text('{"hooks": {}}\n')
-    (repo / "AGENTS.md").write_text("# Repo instructions\n")
-    (repo / "AGENTS.override.md").write_text("# Override instructions\n")
-    (repo / "CLAUDE.md").write_text("# Legacy instructions\n")
+    (repo / ".Claude/settings.json").write_text('{"hooks": {}}\n', encoding="utf-8")
+    (repo / "AGENTS.md").write_text("# Repo instructions\n", encoding="utf-8")
+    (repo / "AGENTS.override.md").write_text("# Override instructions\n", encoding="utf-8")
+    (repo / "CLAUDE.md").write_text("# Legacy instructions\n", encoding="utf-8")
     renamed = [".mcp.json", "mcp.json", ".claude.json", "opencode.jsonc",
                ".cursorrules", ".windsurfrules", ".github/copilot-instructions.md"]
     stripped = [".opencode/settings.json"]
     for name in renamed + stripped:
         target = repo / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("test data")
+        target.write_text("test data", encoding="utf-8")
     g("add", ".")
     g("commit", "-qm", "add snapshot test files")
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 99\n")
+    (repo / "a.py").write_text("x = 99\n", encoding="utf-8")
     g("commit", "-qam", "edit a")
 
     r = xr("diff", "--base", "main", "--author-family", "gemini", "--reviewer", "claude", cwd=repo)
@@ -1834,7 +1921,7 @@ def test_log_coalesces_thoughts_and_times_a_replacement(env_all):
     r = xr("plan", str(plan(env_all)), "--author-family", "codex", cwd=env_all,
            extra_env={"FAKE_EXIT_CLAUDE": "1", "FAKE_THOUGHTS": "20"})
     assert r.returncode == 0, r.stderr + r.stdout
-    assert progress_log(r.stderr).read_text().count("[agy] thinking") == 1
+    assert progress_log(r.stderr).read_text(encoding="utf-8").count("[agy] thinking") == 1
     times = load("xreview", ROOT / "bin/xreview").parse_receipt(r.stdout)["stage_seconds"]["codex"]
     assert times["signing in"] == 0 <= times["reviewing"] <= times["finished"]
 
@@ -1845,7 +1932,7 @@ def test_followup_keeps_completed_named_reviewers_without_shell_overrides(env_al
                extra_env={"XREVIEW_MODEL_CLAUDE": "claude-fable-5-2", "XREVIEW_MODEL_AGY": "gemini-4-neon-medium"})
     assert first.returncode == 0, first.stderr
     receipt = next(env_all.glob("*.review-1-*.md"))
-    proposal.write_text("# Updated plan")
+    proposal.write_text("# Updated plan", encoding="utf-8")
     second = xr("plan", str(proposal), "--previous", str(receipt), cwd=env_all,
                 extra_env={"XREVIEW_EFFORT_AGY": "low"})
     assert second.returncode == 0, second.stderr
@@ -1857,6 +1944,46 @@ def next_step(stderr):
     return stderr[stderr.index("XREVIEW-NEXT "):]
 
 
+def run_retry(command, *, cwd, extra_env=None):
+    if sys.platform != "win32":
+        return xr(*shlex.split(command)[1:], cwd=cwd, extra_env=extra_env)
+    import base64
+    import tempfile
+
+    real_xreview = str((ROOT / "bin/xreview").resolve())
+    powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+    with tempfile.TemporaryDirectory() as temp:
+        wrapper = Path(temp) / "xreview_fake_bootstrap.py"
+        wrapper.write_text(
+            "import os, runpy, sys\n"
+            f"sys.argv[0] = {real_xreview!r}\n"
+            'main = runpy.run_path(sys.argv[0])["main"]\n'
+            'child_env_for = main.__globals__["child_env_for"]\n'
+            'main.__globals__["child_env_for"] = lambda reviewer: {\n'
+            "    **child_env_for(reviewer),\n"
+            '    **{k: v for k, v in os.environ.items() if k.startswith("FAKE_")},\n'
+            "}\n"
+            "sys.exit(main())\n",
+            encoding="utf-8",
+        )
+        old_token = subprocess.list2cmdline([real_xreview]).replace("'", "''")
+        new_token = subprocess.list2cmdline([str(wrapper)]).replace("'", "''")
+        assert old_token in command, command
+        rewritten = command.replace(old_token, new_token)
+        script = f"{rewritten}\nexit $LASTEXITCODE\n"
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        return subprocess.run(
+            [powershell, "-NoProfile", "-EncodedCommand", encoded],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, **(extra_env or {})},
+            timeout=30,
+        )
+
+
 def test_stale_pr_followup_prints_a_command_that_is_accepted(env):
     repo, g = make_repo(env)
     head = g("rev-parse", "HEAD").strip()
@@ -1865,34 +1992,35 @@ def test_stale_pr_followup_prints_a_command_that_is_accepted(env):
     assert first.returncode == 0, first.stderr
     receipt = next((repo / ".xreview-logs").glob("xreview-pr7*.md"))
     base = head
-    (repo / "a.py").write_text("x = 9\n"); g("commit", "-qam", "fix")
+    (repo / "a.py").write_text("x = 9\n", encoding="utf-8"); g("commit", "-qam", "fix")
     head = g("rev-parse", "HEAD").strip()
     fake_gh(env, head=head, base=base, moved_base_name="release")
     stale = xr("pr", "7", "--no-post", "--previous", str(receipt), cwd=repo)
     assert stale.returncode == 2 and "Stale" in stale.stdout
     fake_gh(env, head=head, base=base, base_name="release")
-    again = xr(*shlex.split(next_step(stale.stderr).splitlines()[1])[1:], cwd=repo)
+    again = run_retry(next_step(stale.stderr).splitlines()[1], cwd=repo)
     assert again.returncode == 0, again.stderr
 
 
 def test_unverified_pr_prints_a_retry_command_until_attempts_run_out(env):
     repo, g = make_repo(env)
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
+    budget = "12" if sys.platform == "win32" else "4"
     stall = {"FAKE_GH_STALL": "verify"}
-    r = xr("pr", "7", "--no-post", "--pass-timeout", "4", cwd=repo, extra_env=stall)
+    r = xr("pr", "7", "--no-post", "--pass-timeout", budget, cwd=repo, extra_env=stall)
     for _ in range(2):
         assert r.returncode == 2 and "timed out" in r.stdout
-        command = shlex.split(next_step(r.stderr).splitlines()[1])[1:]
-        r = xr(*command, cwd=repo, extra_env=stall)
+        r = run_retry(next_step(r.stderr).splitlines()[1], cwd=repo, extra_env=stall)
     assert next_step(r.stderr).startswith("XREVIEW-NEXT blocked. PR verification still fails after 3 runs")
 
 
 def test_unverified_pr_retry_command_finishes_the_review(env):
     repo, g = make_repo(env)
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
-    r = xr("pr", "7", "--no-post", "--pass-timeout", "4", cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
+    budget = "12" if sys.platform == "win32" else "4"
+    r = xr("pr", "7", "--no-post", "--pass-timeout", budget, cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
     assert r.returncode == 2
-    again = xr(*shlex.split(next_step(r.stderr).splitlines()[1])[1:], cwd=repo)
+    again = run_retry(next_step(r.stderr).splitlines()[1], cwd=repo)
     assert again.returncode == 0, again.stderr
 
 
@@ -1908,7 +2036,8 @@ def test_followup_validation_only_retry_does_not_rebuild_the_delta(env, monkeypa
     (repo / "a.py").write_text("x = 3\n")
     g("commit", "-qam", "follow-up")
     fake_gh(env, head=g("rev-parse", "HEAD").strip())
-    attempt = xr("pr", "7", "--no-post", "--pass-timeout", "4", "--previous", str(saved_receipt(first)),
+    budget = "12" if sys.platform == "win32" else "4"
+    attempt = xr("pr", "7", "--no-post", "--pass-timeout", budget, "--previous", str(saved_receipt(first)),
                  cwd=repo, extra_env={"FAKE_GH_STALL": "verify"})
     assert attempt.returncode == 2, attempt.stderr
     module = load_xreview_with_fake_env(monkeypatch)
@@ -1930,7 +2059,7 @@ def test_policy_change_after_pass1_prints_a_command_that_is_accepted(env_all):
     repo, g = make_repo(env_all)
     base = g("rev-parse", "HEAD").strip()
     g("checkout", "-qb", "new-base")
-    (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["claude"]}')
+    (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["claude"]}', encoding="utf-8")
     g("add", "."); g("commit", "-qm", "new base")
     moved = g("rev-parse", "HEAD").strip()
     g("checkout", "-q", "main")
@@ -1938,13 +2067,185 @@ def test_policy_change_after_pass1_prints_a_command_that_is_accepted(env_all):
     r = xr("pr", "7", "--no-post", "--author-family", "codex", cwd=repo)
     assert r.returncode == 2 and "excludes claude" in r.stdout
     fake_gh(env_all, head=base, base=moved)
-    again = xr(*shlex.split(next_step(r.stderr).splitlines()[1])[1:], cwd=repo)
+    again = run_retry(next_step(r.stderr).splitlines()[1], cwd=repo)
     assert again.returncode == 0, again.stderr
     receipt = load("xreview", ROOT / "bin/xreview").parse_receipt(again.stdout)
     assert set(receipt["completed_reviewers"]) == {"codex", "agy"}
     assert len([c for c in calls(env_all) if c["tool"] == "agy" and "-p" in c["args"]]) == 1
 
 
+def test_retry_command_preserves_brief_quotes_and_metacharacters(env_all, monkeypatch, capsys):
+    p = plan(env_all)
+    brief = 'don\u2019t say "hi" & keep \'single\' \\"slashes\\" $env:PATH'
+    monkeypatch.chdir(env_all)
+    module = load_xreview_with_fake_env(monkeypatch)
+    monkeypatch.setattr(module.ReviewerBudget, "claim_fallback", lambda self: False)
+    monkeypatch.setenv("FAKE_EXIT_CODEX", "1")
+    assert module.main(["plan", str(p), "--author-family", "gemini", "--brief", brief]) == 2
+    step = next_step(capsys.readouterr().err)
+    assert step.startswith("XREVIEW-NEXT retry now")
+    command = step.splitlines()[1]
+    monkeypatch.delenv("FAKE_EXIT_CODEX")
+    again = run_retry(command, cwd=env_all)
+    assert again.returncode == 0, again.stderr
+    assert f"- **Brief:** {brief}" in again.stdout
+    prompts = [c["stdin"] or c["prompt_file"] for c in calls(env_all) if c["stdin"] or c["prompt_file"]]
+    assert any(brief in text for text in prompts)
+
+
+def test_windows_rerun_command_uses_process_start_info_for_quotes_and_native_spool(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    module = load("xreview", ROOT / "bin/xreview")
+    assert module.ps_string("") == "''"
+    assert module.ps_string("\u2019foo") == "('' + [char]0x2019 + 'foo')"
+    assert module.ps_string("plain") == "'plain'"
+    monkeypatch.setattr(module.platform, "WINDOWS", True)
+    args = SimpleNamespace(
+        mode="plan", target="plan.md", base=None, pr_head=None, pr_patch_sha256=None,
+        given_brief='don\u2019t say "hi" & keep \'single\'', cli_fallback=None, reviewer=None,
+        followup_reviewer=None, model=None, timeout=420, pass_timeout=1800, no_post=False,
+    )
+    command = module.rerun_command(args, "codex", retry="r.md", native=["claude", "agy"], temp_spool=True)
+    assert "[Diagnostics.ProcessStartInfo]::new()" in command
+    assert "$c.StandardOutputEncoding = [Text.UTF8Encoding]::new($false);" in command
+    assert "$global:LASTEXITCODE = $p.ExitCode" in command
+    assert "native-create --temp" in command
+    assert "--native-spool" in command and "--native-reviewer claude --native-reviewer agy" in command
+    assert r'\"hi\"' in command and "''single''" in command and "[char]0x2019" in command
+
+    curly_dir = tmp_path / "O\u2019Neil"
+    curly_dir.mkdir()
+    monkeypatch.chdir(curly_dir)
+    monkeypatch.setenv("XREVIEW_LOG_DIR", str(curly_dir / "logs"))
+    if sys.platform != "win32":
+        monkeypatch.setattr(module.platform, "executable_words", lambda words: ["/usr/bin/git", *words[1:]], raising=False)
+    monkeypatch.setattr(module.platform, "user_identity", lambda: "S-1-5-21-test", raising=False)
+    monkeypatch.setattr(module, "current_branch", lambda *, exact: "feat/O\u2019Neil")
+    diff_args = SimpleNamespace(mode="diff", target=None, merge_base="main", previous=None, retry_failed=None)
+    reset = module.reset_command(diff_args, "primary", tmp_path / "cycles", base="main")
+    assert "Set-Location -LiteralPath (" in reset and "[char]0x2019" in reset
+    assert "$env:XREVIEW_LOG_DIR =" not in reset
+    assert "$s.EnvironmentVariables['XREVIEW_LOG_DIR'] =" in reset
+    assert "$s.StandardOutputEncoding = [Text.UTF8Encoding]::new($false);" in reset
+    assert reset.count("$s.WorkingDirectory = ") == 2
+    assert "[string]::Equals($ref, ('feat/O' + [char]0x2019 + 'Neil'), [StringComparison]::Ordinal)" in reset
+
+
+def test_windows_diff_reset_reads_unicode_ref_from_target_checkout(tmp_path, monkeypatch):
+    import base64
+    import shutil
+    from types import SimpleNamespace
+
+    if sys.platform == "win32":
+        powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+    else:
+        powershell = shutil.which("pwsh")
+    if not powershell:
+        pytest.skip("PowerShell is unavailable")
+
+    module = load("xreview", ROOT / "bin/xreview")
+    repo = tmp_path / "O\u2019Neil"
+    repo.mkdir()
+    branch = "feat/O\u2019Neil\u00a0"
+    subprocess.run(["git", "init", "-q", "--template="], cwd=repo, check=True)
+    subprocess.run(["git", "symbolic-ref", "HEAD", f"refs/heads/{branch}"], cwd=repo, check=True)
+
+    monkeypatch.chdir(repo)
+    current_branch = module.current_branch(exact=True)
+    assert current_branch == branch
+    assert module.current_branch() == branch.rstrip()
+    monkeypatch.setattr(module, "current_branch", lambda *, exact: current_branch)
+    monkeypatch.setattr(module.platform, "WINDOWS", True)
+    monkeypatch.setattr(module.platform, "user_identity", lambda: "S-1-5-21-test", raising=False)
+    if sys.platform != "win32":
+        git = shutil.which("git")
+        monkeypatch.setattr(module.platform, "executable_words", lambda words: [git, *words[1:]], raising=False)
+    real_invoke = module.ps_invoke
+
+    def invoke_with_probe(words, **kwargs):
+        if words[0] == "xreview":
+            words = [sys.executable, "-c", "import pathlib; print(ascii(pathlib.Path.cwd().name))"]
+        return real_invoke(words, **kwargs)
+
+    monkeypatch.setattr(module, "ps_invoke", invoke_with_probe)
+    args = SimpleNamespace(mode="diff", target=None, merge_base="main", previous=None, retry_failed=None)
+    command = module.reset_command(args, "primary", tmp_path / "cycles", base="main")
+    command = command.removeprefix("XREVIEW-RESET-COMMAND: ")
+    script = f"[Console]::OutputEncoding = [Text.Encoding]::ASCII; {command}\nexit $LASTEXITCODE"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    argv = [powershell, "-NoProfile", "-EncodedCommand", encoded]
+    result = subprocess.run(
+        argv, cwd=tmp_path, capture_output=True, encoding="utf-8", errors="replace", timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == ascii(repo.name)
+
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/another"], cwd=repo, check=True)
+    refused = subprocess.run(
+        argv, cwd=tmp_path, capture_output=True, encoding="utf-8", errors="replace", timeout=30
+    )
+    assert refused.returncode != 0
+    assert refused.stdout.strip() == ""
+    assert "checkout no longer matches the review cycle" in refused.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="executes Windows PowerShell 5.1 command quoting")
+def test_windows_native_rerun_and_reset_commands_execute_in_powershell(tmp_path, monkeypatch):
+    import base64
+    from types import SimpleNamespace
+
+    module = load("xreview", ROOT / "bin/xreview")
+    powershell = str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+
+    # Exercise UTF-8 spool capture under a Unicode temp path and curly-quote brief delivery.
+    unicode_tmp = tmp_path / "Jos\u00e9 \u6e2c"
+    unicode_tmp.mkdir()
+    brief = '\u2019lead don\u2019t say "hi" & keep \'single\''
+    args = SimpleNamespace(
+        mode="plan", target=str(tmp_path / "PLAN.md"), base=None, pr_head=None, pr_patch_sha256=None,
+        given_brief=brief, cli_fallback=None, reviewer=None, followup_reviewer=None, model=None,
+        timeout=420, pass_timeout=1800, no_post=False,
+    )
+    command = module.rerun_command(args, "codex", retry="r.md", native=["claude", "agy"], temp_spool=True)
+    probe = tmp_path / "probe_argv.py"
+    probe.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    real_xreview = str((ROOT / "bin/xreview").resolve())
+    old_token = subprocess.list2cmdline([real_xreview]).replace("'", "''")
+    new_token = subprocess.list2cmdline([str(probe)]).replace("'", "''")
+    head, sep, tail = command.rpartition(old_token)
+    assert sep, command
+    rewritten = head + new_token + tail
+    script = f"{rewritten}\nexit $LASTEXITCODE\n"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    env = {**os.environ, "TMP": str(unicode_tmp), "TEMP": str(unicode_tmp)}
+    res = subprocess.run(
+        [powershell, "-NoProfile", "-EncodedCommand", encoded],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    lines = [line for line in res.stdout.splitlines() if line.strip()]
+    argv = json.loads(lines[-1])
+    spool_path = Path(argv[argv.index("--native-spool") + 1])
+    assert spool_path.is_dir() and "Jos\u00e9 \u6e2c" in str(spool_path)
+    assert argv[argv.index("--brief") + 1] == brief
+
+    # Exercise curly apostrophe in Set-Location and leading special character in ps_string.
+    curly_dir = tmp_path / "O\u2019Neil"
+    curly_dir.mkdir()
+    lead = "\u2019lead"
+    check_script = (
+        f"Set-Location -LiteralPath {module.ps_string(str(curly_dir))} -ErrorAction Stop; "
+        f"$v = {module.ps_string(lead)}; "
+        "if ((Get-Location).Path -ne $v -and (Get-Location).Path.EndsWith('Neil') -and $v.Length -eq 5) { exit 0 } else { exit 2 }"
+    )
+    res2 = subprocess.run(
+        [powershell, "-NoProfile", "-EncodedCommand", base64.b64encode(check_script.encode("utf-16-le")).decode("ascii")],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+    )
+    assert res2.returncode == 0, res2.stderr + res2.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="executes the emitted POSIX shell command")
 @pytest.mark.parametrize("temp_spool, create", [(False, "xreview native-create"), (True, "xreview native-create --temp")])
 def test_native_retry_command_creates_a_matching_spool(temp_spool, create):
     from types import SimpleNamespace
@@ -1989,13 +2290,13 @@ def test_retry_requires_the_current_receipt(env_all):
 
 def test_trusted_base_xreview_config_excludes_vendor(env_all):
     repo, g = make_repo(env_all)
-    (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["agy"]}\n')
+    (repo / ".xreview-config.json").write_text('{"exclude_vendors": ["agy"]}\n', encoding="utf-8")
     g("add", ".xreview-config.json")
     g("commit", "-qm", "policy on main")
     g("checkout", "-qb", "feature")
     # Untrusted branch tries to re-enable all vendors; base branch policy still wins!
-    (repo / ".xreview-config.json").write_text('{"exclude_vendors": []}\n')
-    (repo / "a.py").write_text("x = 7\n")
+    (repo / ".xreview-config.json").write_text('{"exclude_vendors": []}\n', encoding="utf-8")
+    (repo / "a.py").write_text("x = 7\n", encoding="utf-8")
     g("commit", "-qam", "feature edit")
 
     r = xr("diff", "--base", "main", "--author-family", "claude", cwd=repo)
@@ -2005,12 +2306,12 @@ def test_trusted_base_xreview_config_excludes_vendor(env_all):
     # A policy file added ONLY on the feature branch (absent on main) is ignored!
     repo2 = env_all / "repo2"
     repo2.mkdir()
-    g2 = lambda *a: subprocess.run(["git", "-C", str(repo2), *a], check=True, capture_output=True, text=True).stdout
+    g2 = lambda *a: subprocess.run(["git", "-C", str(repo2), *a], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     g2("init", "-q", "-b", "main"); g2("config", "user.email", "t@t"); g2("config", "user.name", "t")
-    (repo2 / "a.py").write_text("x = 1\n"); g2("add", "."); g2("commit", "-qm", "base")
+    (repo2 / "a.py").write_text("x = 1\n", encoding="utf-8"); g2("add", "."); g2("commit", "-qm", "base")
     g2("checkout", "-qb", "untrusted-pr")
-    (repo2 / ".xreview-config.json").write_text('{"exclude_vendors": ["agy"]}\n')
-    (repo2 / "a.py").write_text("x = 2\n")
+    (repo2 / ".xreview-config.json").write_text('{"exclude_vendors": ["agy"]}\n', encoding="utf-8")
+    (repo2 / "a.py").write_text("x = 2\n", encoding="utf-8")
     g2("add", "."); g2("commit", "-qm", "try to suppress agy")
     r2 = xr("diff", "--base", "main", "--author-family", "claude", cwd=repo2)
     assert r2.returncode == 0, r2.stderr + r2.stdout
@@ -2019,12 +2320,12 @@ def test_trusted_base_xreview_config_excludes_vendor(env_all):
 
 def test_retry_failed_works_on_failed_followup_pass(env_all):
     p = env_all / "FOLLOWUP_RETRY.md"
-    p.write_text("# Plan\nInitial\n")
+    p.write_text("# Plan\nInitial\n", encoding="utf-8")
     r1 = xr("plan", str(p), "--author-family", "gemini", cwd=env_all)
     assert r1.returncode == 0
     pass1_file = env_all / "FOLLOWUP_RETRY.review-1-claude+codex.md"
 
-    p.write_text("# Plan\nEdited for pass 2\n")
+    p.write_text("# Plan\nEdited for pass 2\n", encoding="utf-8")
     r2_fail = xr(
         "plan",
         str(p),
@@ -2047,7 +2348,7 @@ def test_moving_base_does_not_reset_cycle_and_url_pr_receipt_saves_cleanly(env_a
     repo, g = make_repo(env_all)
     g("update-ref", "refs/remotes/origin/main", "main")
     g("checkout", "-qb", "claude/sub/feature")
-    (repo / "a.py").write_text("x = 2\n")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
     g("commit", "-qam", "first feature commit")
 
     r1 = xr("diff", "--base", "origin/main", "--author-family", "gemini", cwd=repo)
@@ -2060,7 +2361,7 @@ def test_moving_base_does_not_reset_cycle_and_url_pr_receipt_saves_cleanly(env_a
     # Advance main & origin/main (changing base_sha while merge-base stays fixed):
     # duplicate Pass 1 under any equivalent ref spelling must still be blocked!
     g("checkout", "-q", "main")
-    (repo / "other.py").write_text("y = 1\n")
+    (repo / "other.py").write_text("y = 1\n", encoding="utf-8")
     g("add", "other.py")
     g("commit", "-qm", "advance main")
     g("update-ref", "refs/remotes/origin/main", "main")
@@ -2074,7 +2375,7 @@ def test_moving_base_does_not_reset_cycle_and_url_pr_receipt_saves_cleanly(env_a
     g("checkout", "-q", "main")
     g("branch", "-D", "claude/sub/feature")
     g("checkout", "-qb", "claude/sub/feature")
-    (repo / "a.py").write_text("x = 3\n")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8")
     g("commit", "-qam", "fresh work on reused branch name")
     fresh = xr("diff", "--base", "main", "--author-family", "gemini", cwd=repo)
     assert fresh.returncode == 0, fresh.stderr
@@ -2087,7 +2388,7 @@ def test_moving_base_does_not_reset_cycle_and_url_pr_receipt_saves_cleanly(env_a
     head = g("rev-parse", "HEAD").strip()
     base = g("rev-parse", "main").strip()
     gh_bin = env_all / "bin/gh"
-    gh_bin.write_text(f"""#!/usr/bin/env python3
+    write_executable(gh_bin, f"""#!/usr/bin/env python3
 import json, os, sys
 a = sys.argv[1:]
 if os.environ.get("FAKE_GH_FAIL") == "1":
@@ -2103,7 +2404,6 @@ elif a[:2] == ["pr", "view"]:
 elif a[:2] == ["pr", "diff"]:
     print("+x = 3")
 """)
-    gh_bin.chmod(0o755)
 
     pr_run = xr("pr", "https://github.com/o/r/pull/42", "--no-post", "--author-family", "gemini", cwd=repo)
     assert pr_run.returncode == 0, pr_run.stderr
@@ -2134,7 +2434,7 @@ elif a[:2] == ["pr", "diff"]:
 
 def test_followup_failed_snapshot_change_recovery_and_phase_validation(env_all):
     p = env_all / "RECOVERY.md"
-    p.write_text("# Plan\nInitial\n")
+    p.write_text("# Plan\nInitial\n", encoding="utf-8")
     # First trigger a Pass-1 failure so we also have an old failed Pass-1 receipt on S1.
     p1_fail = xr(
         "plan",
@@ -2161,7 +2461,7 @@ def test_followup_failed_snapshot_change_recovery_and_phase_validation(env_all):
     completed_p1_file = saved_receipt(p1_ok)
 
     # Edit plan to S2 and trigger a failed follow-up.
-    p.write_text("# Plan\nEdited S2\n")
+    p.write_text("# Plan\nEdited S2\n", encoding="utf-8")
     fup_fail = xr(
         "plan",
         str(p),
@@ -2180,12 +2480,12 @@ def test_followup_failed_snapshot_change_recovery_and_phase_validation(env_all):
     assert same_snap_prev.returncode == 1 and "--retry-failed" in same_snap_prev.stderr
 
     # Reverting plan to S1 and trying to pass old failed Pass-1 receipt in followup_failed MUST be rejected!
-    p.write_text("# Plan\nInitial\n")
+    p.write_text("# Plan\nInitial\n", encoding="utf-8")
     reopen_attempt = xr("plan", str(p), "--retry-failed", str(failed_p1_file), cwd=env_all)
     assert reopen_attempt.returncode == 1 and "Pass-1 receipt" in reopen_attempt.stderr
 
     # Editing plan to S3 (changing snapshot after followup_failed): --retry-failed directs to --previous, and --previous succeeds!
-    p.write_text("# Plan\nEdited S3 after failure\n")
+    p.write_text("# Plan\nEdited S3 after failure\n", encoding="utf-8")
     changed_retry = xr("plan", str(p), "--retry-failed", str(failed_fup_file), cwd=env_all)
     assert changed_retry.returncode == 1 and "--previous" in changed_retry.stderr
 
@@ -2197,7 +2497,7 @@ def test_followup_failed_snapshot_change_recovery_and_phase_validation(env_all):
 def test_legacy_cycle_key_migrates_forward_and_shared_tmp_separates_repos(env_all):
     repo1, g1 = make_repo(env_all)
     g1("checkout", "-qb", "feature")
-    (repo1 / "a.py").write_text("x = 10\n")
+    (repo1 / "a.py").write_text("x = 10\n", encoding="utf-8")
     g1("commit", "-qam", "c1")
     base_sha = g1("rev-parse", "main").strip()
 
@@ -2205,8 +2505,7 @@ def test_legacy_cycle_key_migrates_forward_and_shared_tmp_separates_repos(env_al
     import hashlib as _hl
     legacy_key = _hl.sha256(f"diff\0feature\0{base_sha}\0primary".encode()).hexdigest()[:24]
     cycles_dir = repo1 / ".git/info/xreview-cycles"
-    cycles_dir.mkdir(parents=True, exist_ok=True)
-    (cycles_dir / f"{legacy_key}.json").write_text(json.dumps({"state": "followup_completed", "cycle_id": "legacy123"}))
+    write_credential(cycles_dir / f"{legacy_key}.json", json.dumps({"state": "followup_completed", "cycle_id": "legacy123"}))
 
     blocked = xr("diff", "--base", "main", "--author-family", "gemini", cwd=repo1)
     assert blocked.returncode == 1 and "2-pass review limit is reached" in blocked.stderr
@@ -2215,11 +2514,11 @@ def test_legacy_cycle_key_migrates_forward_and_shared_tmp_separates_repos(env_al
     # Two repos sharing a single fallback cycles_dir do not collide on identical branch + base names.
     repo2 = env_all / "second_repo"
     repo2.mkdir()
-    g2 = lambda *a: subprocess.run(["git", "-C", str(repo2), *a], check=True, capture_output=True, text=True).stdout
+    g2 = lambda *a: subprocess.run(["git", "-C", str(repo2), *a], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     g2("init", "-q", "-b", "main"); g2("config", "user.email", "t@t"); g2("config", "user.name", "t")
-    (repo2 / "b.py").write_text("y = 1\n"); g2("add", "."); g2("commit", "-qm", "other base")
+    (repo2 / "b.py").write_text("y = 1\n", encoding="utf-8"); g2("add", "."); g2("commit", "-qm", "other base")
     g2("checkout", "-qb", "feature")
-    (repo2 / "b.py").write_text("y = 2\n"); g2("commit", "-qam", "other feature")
+    (repo2 / "b.py").write_text("y = 2\n", encoding="utf-8"); g2("commit", "-qam", "other feature")
 
     mod = load("xr_sep_mod", ROOT / "bin/xreview")
     import argparse as _ap
@@ -2241,7 +2540,7 @@ def test_stream_success_requires_a_terminal_event(env_all, reviewer):
     result = xr("plan", str(plan(env_all)), "--reviewer", reviewer, "--author-family", author, cwd=env_all,
                 extra_env={"FAKE_NO_TERMINAL": reviewer, "XREVIEW_EXCLUDE_VENDORS": ",".join({"claude", "codex", "agy"} - {reviewer})})
     assert result.returncode == 2 and "exited without a terminal response" in result.stdout
-    rows = [json.loads(line) for line in attempt_log(result.stderr).read_text().splitlines()]
+    rows = [json.loads(line) for line in attempt_log(result.stderr).read_text(encoding="utf-8").splitlines()]
     assert rows[-1]["outcome"] == "missing_terminal" and rows[-1]["terminal_status"] is None
 
 
@@ -2250,8 +2549,8 @@ def test_attempt_journal_keeps_primary_and_failed_replacement(env_all):
                 extra_env={"FAKE_EXIT_CLAUDE": "1", "FAKE_EXIT_CODEX": "1", "FAKE_DIAG_CLAUDE": "HTTP 429 SECRET-TOOL-ARG"})
     assert result.returncode == 0, result.stderr
     path = attempt_log(result.stderr)
-    assert path.stat().st_mode & 0o777 == 0o600
-    raw = path.read_text()
+    assert_private_file(path)
+    raw = path.read_text(encoding="utf-8")
     assert "SECRET-TOOL-ARG" not in raw and "Do the thing" not in raw and str(path) not in result.stdout
     rows = [json.loads(line) for line in raw.splitlines()]
     starts = {row["attempt_id"]: row for row in rows if row["state"] == "started"}
@@ -2262,26 +2561,35 @@ def test_attempt_journal_keeps_primary_and_failed_replacement(env_all):
     assert next(row for row in starts.values() if row["reviewer"] == "codex")["replaces"] == "claude"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_journal_rejects_a_link_and_keeps_existing_files(tmp_path, capsys):
     xr_module = load("xreview", ROOT / "bin/xreview")
     other = tmp_path / "other"
-    other.write_text("keep this")
+    other.write_text("keep this", encoding="utf-8")
     other.chmod(0o600)
     link = tmp_path / "link.log"
     link.symlink_to(other)
     journal = xr_module.AttemptJournal(tmp_path / "progress.log", str(link))
     assert "could not reuse attempt diagnostics" in capsys.readouterr().err
     journal.write({"state": "finished"})
-    assert other.read_text() == "keep this"
-    assert journal.path.read_text() == '{"state":"finished"}\n'
+    assert other.read_text(encoding="utf-8") == "keep this"
+    assert journal.path.read_text(encoding="utf-8") == '{"state":"finished"}\n'
 
 
 def test_fallback_reservation_is_released_for_the_running_peer(env_all):
-    result = xr("plan", str(plan(env_all)), "--author-family", "codex", "--timeout", "10", "--pass-timeout", "10",
-                cwd=env_all, extra_env={"FAKE_EXIT_CLAUDE": "1", "FAKE_WAIT_FOR": "agy:codex", "FAKE_SLEEP_AGY": "6"})
+    # The peer must run past the reservation without depending on process startup speed.
+    budget, delay, wait = ("48", "25", "16") if sys.platform == "win32" else ("10", "6", "5")
+    result = xr(
+        "plan", str(plan(env_all)), "--author-family", "codex", "--timeout", budget, "--pass-timeout", budget,
+        cwd=env_all, process_timeout=int(budget) + 10,
+        extra_env={
+            "FAKE_EXIT_CLAUDE": "1", "FAKE_WAIT_FOR": "agy:codex",
+            "FAKE_WAIT_FOR_SECONDS": wait, "FAKE_SLEEP_AGY": delay,
+        },
+    )
     assert result.returncode == 0, result.stderr + result.stdout
     receipt = load("xreview", ROOT / "bin/xreview").parse_receipt(result.stdout)
-    assert set(receipt["completed_reviewers"]) == {"agy", "codex"}
+    assert set(receipt["completed_reviewers"]) == {"agy", "codex"}, result.stderr + result.stdout
 
 
 def test_budget_keeps_local_caps_and_releases_the_reservation_to_replacements():
@@ -2324,7 +2632,7 @@ def test_two_slow_primaries_do_not_both_lose_the_reservation(env_all):
     result = xr("plan", str(plan(env_all)), "--author-family", "codex", "--timeout", "10", "--pass-timeout", "10",
                 cwd=env_all, extra_env={"FAKE_SLEEP_AGY": "6", "FAKE_SLEEP_CLAUDE": "6"})
     assert result.returncode == 0, result.stderr + result.stdout
-    rows = [json.loads(line) for line in attempt_log(result.stderr).read_text().splitlines()]
+    rows = [json.loads(line) for line in attempt_log(result.stderr).read_text(encoding="utf-8").splitlines()]
     assert sum(row.get("deadline_cause") == "fallback_reservation" for row in rows) == 1
 
 
@@ -2338,6 +2646,9 @@ def test_running_auth_rechecks_reservation_until_its_own_cap(monkeypatch):
     class Proc:
         stdin = stdout = stderr = None
 
+        def close(self):
+            pass
+
         def communicate(self, **kwargs):
             if now[0] == 10:
                 now[0] = 39
@@ -2349,7 +2660,10 @@ def test_running_auth_rechecks_reservation_until_its_own_cap(monkeypatch):
             raise subprocess.TimeoutExpired("fake auth", 0.1)
 
     proc = Proc()
-    monkeypatch.setattr(xr_module.subprocess, "Popen", lambda *a, **k: proc)
+    if sys.platform == "win32":
+        monkeypatch.setattr(xr_module.platform, "JobProcess", lambda *a, **k: proc)
+    else:
+        monkeypatch.setattr(xr_module.subprocess, "Popen", lambda *a, **k: proc)
     killed = []
     monkeypatch.setattr(xr_module, "kill_group", killed.append)
     with pytest.raises(xr_module.ReviewTimeout) as err:
@@ -2357,6 +2671,7 @@ def test_running_auth_rechecks_reservation_until_its_own_cap(monkeypatch):
     assert err.value.cause == "auth_cap" and err.value.timeout == 60 and killed == [proc]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="simulates the POSIX selector and non-blocking pipes")
 def test_deadline_drains_a_ready_terminal_event_across_chunks(tmp_path, monkeypatch):
     xr_module = load("xreview", ROOT / "bin/xreview")
     stdin_read, stdin_write = os.pipe()
@@ -2384,7 +2699,7 @@ def test_deadline_drains_a_ready_terminal_event_across_chunks(tmp_path, monkeypa
     monkeypatch.setattr(xr_module.subprocess, "Popen", lambda *a, **k: proc)
     killed = []
     monkeypatch.setattr(xr_module, "kill_group", killed.append)
-    progress = xr_module.Progress("test", tmp_path, ["agy"])
+    progress = xr_module.Progress("test", tmp_path / "progress", ["agy"])
     journal = xr_module.AttemptJournal(progress.path)
     attempt = xr_module.Attempt(journal, "agy", "gemini-4-neon-medium", "medium", {})
     try:
@@ -2428,7 +2743,7 @@ def test_retry_model_changes_only_the_named_failed_leg(env_all):
                                           "FAKE_EXIT_AGY": "1", "FAKE_EXIT_CLAUDE": "1"})
     assert first.returncode == 2
     receipt = env_all / "PLAN.review-1-claude+agy.md"
-    saved = receipt.read_text()
+    saved = receipt.read_text(encoding="utf-8")
     assert "attempt_log" not in saved
     count = len(calls(env_all))
     retries = ["agy=arbitrary-model", "agy=grok-4.5"]
@@ -2455,12 +2770,11 @@ def test_retry_model_requires_a_failed_receipt(env_all):
 
 def test_opencode_go_reviewer_runs_via_claude_with_go_config_and_separate_slot(env_all):
     p = plan(env_all)
-    cfg = env_all / "opencode-go.json"
-    cfg.write_text(json.dumps({
+    cfg = env_all / "private/opencode-go.json"
+    write_credential(cfg, json.dumps({
         "ANTHROPIC_BASE_URL": "https://opencode.ai/inference/go/anthropic",
         "ANTHROPIC_AUTH_TOKEN": "test-go-token",
     }))
-    cfg.chmod(0o600)
     go_env = {
         "T3CODE_THREAD_ID": "test",
         "CLAUDE_CODE_PLUGIN_DIRS": "/chat-only/plugin",
@@ -2492,7 +2806,7 @@ def test_opencode_go_reviewer_runs_via_claude_with_go_config_and_separate_slot(e
 
     # Follow-up with --previous alone preserves Pass-1 model (glm-5.3) even when XREVIEW_MODEL_OPENCODE is set.
     pass1 = env_all / "PLAN.review-1-glm-5.3.md"
-    p.write_text(p.read_text() + "\nRefined step.\n")
+    p.write_text(p.read_text(encoding="utf-8") + "\nRefined step.\n", encoding="utf-8")
     followup = xr(
         "plan", str(p), "--author-family", "claude", "--previous", str(pass1),
         cwd=env_all, extra_env={**go_env, "XREVIEW_MODEL_OPENCODE": "kimi", "XREVIEW_MODEL": "qwen"},
@@ -2514,9 +2828,8 @@ def test_opencode_go_reviewer_validates_endpoint_models_exclusions_and_family(en
         "https://opencode.ai/inference/go/v1",
         "https://opencode.ai/inference/go/anthropic/v1/messages",
     ):
-        bad_cfg = env_all / "bad.json"
-        bad_cfg.write_text(json.dumps({"ANTHROPIC_BASE_URL": bad_url, "ANTHROPIC_AUTH_TOKEN": "test-token"}))
-        bad_cfg.chmod(0o600)
+        bad_cfg = env_all / "private/bad.json"
+        write_credential(bad_cfg, json.dumps({"ANTHROPIC_BASE_URL": bad_url, "ANTHROPIC_AUTH_TOKEN": "test-token"}))
         bad_endpoint = xr(
             "plan", str(p), "--author-family", "claude", "--reviewer", "opencode",
             cwd=env_all, extra_env={"XREVIEW_OPENCODE_GO_CONFIG": str(bad_cfg)},
@@ -2524,12 +2837,11 @@ def test_opencode_go_reviewer_validates_endpoint_models_exclusions_and_family(en
         assert bad_endpoint.returncode == 2
         assert "https://opencode.ai/inference/go/anthropic" in bad_endpoint.stdout
 
-    good_cfg = env_all / "opencode-go.json"
-    good_cfg.write_text(json.dumps({
+    good_cfg = env_all / "private/opencode-go.json"
+    write_credential(good_cfg, json.dumps({
         "ANTHROPIC_BASE_URL": "https://opencode.ai/inference/go/anthropic",
         "ANTHROPIC_AUTH_TOKEN": "test-go-token",
     }))
-    good_cfg.chmod(0o600)
     non_go = xr(
         "plan", str(p), "--author-family", "gemini", "--reviewer", "opencode", "--model", "claude-opus-5-5",
         cwd=env_all, extra_env={"XREVIEW_OPENCODE_GO_CONFIG": str(good_cfg)},
@@ -2537,7 +2849,7 @@ def test_opencode_go_reviewer_validates_endpoint_models_exclusions_and_family(en
     assert non_go.returncode == 1 and "unsupported OpenCode Go model" in non_go.stderr
 
     other = env_all / "OTHER.md"
-    other.write_text("# Plan\n")
+    other.write_text("# Plan\n", encoding="utf-8")
     same_family = xr(
         "plan", str(other), "--author-family", "claude", "--reviewer", "opencode", "--model", "claude-haiku-5-5",
         cwd=env_all, extra_env={"XREVIEW_OPENCODE_GO_CONFIG": str(good_cfg)},
@@ -2545,7 +2857,7 @@ def test_opencode_go_reviewer_validates_endpoint_models_exclusions_and_family(en
     assert same_family.returncode == 0 and "**Same-family reviewer:** opencode" in same_family.stdout
 
     third = env_all / "THIRD.md"
-    third.write_text("# Plan\n")
+    third.write_text("# Plan\n", encoding="utf-8")
     unknown_author = xr("plan", str(third), "--reviewer", "opencode", "--model", "claude-haiku-5-5", cwd=env_all,
                         extra_env={"XREVIEW_OPENCODE_GO_CONFIG": str(good_cfg)})
     assert unknown_author.returncode == 1 and "label a same-family review" in unknown_author.stderr
@@ -2570,12 +2882,11 @@ def test_opencode_go_reviewer_validates_endpoint_models_exclusions_and_family(en
 
 def test_opencode_go_retry_model_and_no_replacement(env_all):
     p = plan(env_all)
-    cfg = env_all / "opencode-go.json"
-    cfg.write_text(json.dumps({
+    cfg = env_all / "private/opencode-go.json"
+    write_credential(cfg, json.dumps({
         "ANTHROPIC_BASE_URL": "https://opencode.ai/inference/go/anthropic",
         "ANTHROPIC_AUTH_TOKEN": "test-go-token",
     }))
-    cfg.chmod(0o600)
     first = xr(
         "plan", str(p), "--author-family", "claude", "--reviewer", "opencode", "--model", "deepseek-v4-pro",
         cwd=env_all, extra_env={"XREVIEW_OPENCODE_GO_CONFIG": str(cfg), "FAKE_EXIT_CLAUDE": "1"},
@@ -2601,17 +2912,16 @@ def test_opencode_go_retry_model_and_no_replacement(env_all):
 
 def test_load_opencode_go_config_supports_jail_provider_env_and_env_fallback(tmp_path, monkeypatch):
     xr_mod = load("xreview", ROOT / "bin/xreview")
-    monkeypatch.setenv("HOME", str(tmp_path))
+    set_profile(monkeypatch, tmp_path)
     monkeypatch.delenv("XREVIEW_OPENCODE_GO_CONFIG", raising=False)
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
 
-    jail_cfg = tmp_path / "provider-env.json"
-    jail_cfg.write_text(json.dumps({
+    jail_cfg = tmp_path / "private/provider-env.json"
+    write_credential(jail_cfg, json.dumps({
         "ANTHROPIC_BASE_URL": "https://opencode.ai/inference/go/anthropic/",
         "ANTHROPIC_AUTH_TOKEN": "jail-token",
     }))
-    jail_cfg.chmod(0o600)
     monkeypatch.setattr(xr_mod, "JAIL_PROVIDER_ENV_PATH", jail_cfg)
 
     url, token, err = xr_mod.load_opencode_go_config()
@@ -2636,7 +2946,7 @@ def test_load_opencode_go_config_supports_jail_provider_env_and_env_fallback(tmp
     assert "secret" not in err and "example.com" not in err
 
     # Non-Go /run/provider-env.json falls through to valid Go env vars.
-    jail_cfg.write_text(json.dumps({"OTHER_PROVIDER_URL": "https://other.example"}))
+    jail_cfg.write_text(json.dumps({"OTHER_PROVIDER_URL": "https://other.example"}), encoding="utf-8")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://opencode.ai/inference/go/anthropic")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "env-token")
     url, token, err = xr_mod.load_opencode_go_config()
@@ -2654,7 +2964,7 @@ def test_load_opencode_go_config_supports_jail_provider_env_and_env_fallback(tmp
 )
 def test_handoff_runs_single_opposing_primary_reviewer(env_all, author, expected_reviewer, expected_model):
     brief = env_all / f"HANDOFF_{author.upper()}.md"
-    brief.write_text("# Handoff\nCarry out step 1.\n")
+    brief.write_text("# Handoff\nCarry out step 1.\n", encoding="utf-8")
     r = xr("handoff", str(brief), "--author-family", author, "--brief", "hand off work", cwd=env_all)
     assert r.returncode == 0, r.stderr + r.stdout
     rec = load("xreview", ROOT / "bin/xreview").parse_receipt(r.stdout)
@@ -2668,13 +2978,13 @@ def test_handoff_runs_single_opposing_primary_reviewer(env_all, author, expected
 
 def test_handoff_followup_diffs_brief_and_enforces_two_pass_limit(env_all):
     brief = env_all / "HANDOFF_CYCLE.md"
-    brief.write_text("# Handoff\nInitial step.\n")
+    brief.write_text("# Handoff\nInitial step.\n", encoding="utf-8")
     r1 = xr("handoff", str(brief), "--author-family", "claude", cwd=env_all)
     assert r1.returncode == 0, r1.stderr + r1.stdout
     pass1 = env_all / "HANDOFF_CYCLE.review-1-gpt-6.2-sol.md"
     assert pass1.is_file()
 
-    brief.write_text("# Handoff\nRevised step.\n")
+    brief.write_text("# Handoff\nRevised step.\n", encoding="utf-8")
     r2 = xr("handoff", str(brief), "--previous", str(pass1), cwd=env_all)
     assert r2.returncode == 0, r2.stderr + r2.stdout
     rec2 = load("xreview", ROOT / "bin/xreview").parse_receipt(r2.stdout)
@@ -2683,7 +2993,7 @@ def test_handoff_followup_diffs_brief_and_enforces_two_pass_limit(env_all):
     followup = [c for c in calls(env_all) if c["tool"] == "codex" and "-o" in c["args"]][-1]
     assert "-Initial step." in followup["stdin"] and "+Revised step." in followup["stdin"]
 
-    brief.write_text("# Handoff\nThird step.\n")
+    brief.write_text("# Handoff\nThird step.\n", encoding="utf-8")
     r3 = xr("handoff", str(brief), "--previous", str(pass1), cwd=env_all)
     assert r3.returncode == 1
     assert "2-pass review limit is reached" in r3.stderr
@@ -2700,7 +3010,7 @@ def reviewed_by(env_all):
 
 def test_plan_and_handoff_share_one_cycle_per_file(env_all):
     brief = env_all / "SHARED.md"
-    brief.write_text("# Brief\nStep one.\n")
+    brief.write_text("# Brief\nStep one.\n", encoding="utf-8")
     first = xr("plan", str(brief), "--author-family", "claude", cwd=env_all)
     assert first.returncode == 0, first.stderr + first.stdout
     plan_receipt = env_all / "SHARED.review-1-codex+agy.md"
@@ -2708,7 +3018,7 @@ def test_plan_and_handoff_share_one_cycle_per_file(env_all):
     count = len(calls(env_all))
     again = xr("handoff", str(brief), "--author-family", "claude", cwd=env_all)
     assert again.returncode == 1 and "already has a plan review cycle" in again.stderr
-    brief.write_text("# Brief\nStep one, revised.\n")
+    brief.write_text("# Brief\nStep one, revised.\n", encoding="utf-8")
     crossed = xr("handoff", str(brief), "--previous", str(plan_receipt), cwd=env_all)
     assert crossed.returncode == 1 and "already has a plan review cycle" in crossed.stderr
     assert len(calls(env_all)) == count
@@ -2716,7 +3026,7 @@ def test_plan_and_handoff_share_one_cycle_per_file(env_all):
 
 def test_handoff_retry_keeps_its_mode_and_explicit_reviewer_works(env_all):
     brief = env_all / "HANDOFF_RETRY.md"
-    brief.write_text("# Handoff\nRetry me.\n")
+    brief.write_text("# Handoff\nRetry me.\n", encoding="utf-8")
     failed = xr("handoff", str(brief), "--author-family", "claude", cwd=env_all,
                 extra_env={"FAKE_EXIT": "1"})
     assert failed.returncode == 2
@@ -2728,7 +3038,7 @@ def test_handoff_retry_keeps_its_mode_and_explicit_reviewer_works(env_all):
     assert load("xreview", ROOT / "bin/xreview").parse_receipt(retried.stdout)["completed_reviewers"] == ["codex"]
 
     named = env_all / "HANDOFF_NAMED.md"
-    named.write_text("# Handoff\nUse Antigravity.\n")
+    named.write_text("# Handoff\nUse Antigravity.\n", encoding="utf-8")
     before = len(calls(env_all))
     picked = xr("handoff", str(named), "--author-family", "claude", "--reviewer", "agy", cwd=env_all)
     assert picked.returncode == 0, picked.stderr + picked.stdout
@@ -2738,7 +3048,7 @@ def test_handoff_retry_keeps_its_mode_and_explicit_reviewer_works(env_all):
 
 def test_handoff_model_needs_a_named_reviewer(env_all):
     brief = env_all / "HANDOFF_MODEL.md"
-    brief.write_text("# Handoff\nPick a model.\n")
+    brief.write_text("# Handoff\nPick a model.\n", encoding="utf-8")
     r = xr("handoff", str(brief), "--author-family", "claude", "--model", "gpt-6.2-sol", cwd=env_all)
     assert r.returncode == 2 and "--model requires --reviewer" in r.stderr
     assert not calls(env_all)
@@ -2756,8 +3066,7 @@ def model_note(env):
 
 def set_note(env, **until):
     note = model_note(env)
-    note.parent.mkdir(parents=True, exist_ok=True)
-    note.write_text(json.dumps({"version": 1, "unavailable": {
+    write_credential(note, json.dumps({"version": 1, "unavailable": {
         name: {"until": value, "reason": "test limit"} for name, value in until.items()}}))
 
 
@@ -2777,10 +3086,10 @@ def test_failed_reviewer_is_replaced_without_a_retry_and_stays_replaced(env_all,
     assert receipt["same_family_reviewers"] == ["agy"] and not receipt["failed_reviewers"]
     assert receipt["failures"][0]["reviewer"] == "codex" and receipt["failures"][0]["replaced_by"] == "agy"
     assert "same-family) — completed" in r1.stdout and "**Same-family reviewer:** agy" in r1.stdout
-    log = progress_log(r1.stderr).read_text()
+    log = progress_log(r1.stderr).read_text(encoding="utf-8")
     assert "XREVIEW-FAILED codex (gpt-6.2-sol): " in log and failure in log and "replaced by agy" in log
     assert len(reviews(env_all, "codex")) == 1
-    p.write_text("# Plan\nEdited\n")
+    p.write_text("# Plan\nEdited\n", encoding="utf-8")
     r2 = xr("plan", str(p), "--previous", str(env_all / "PLAN.review-1-claude+agy.md"), cwd=env_all)
     assert r2.returncode == 0, r2.stderr + r2.stdout
     assert "Replacement finding." in reviews(env_all, "agy")[-1]["stdin"] and len(reviews(env_all, "codex")) == 1
@@ -2807,7 +3116,7 @@ def test_same_family_prompt_says_so_and_is_not_the_default(env_all):
     assert "the author used your model family" in reviews(env_all, "claude")[0]["stdin"]
     assert "You are the cross-model reviewer" in reviews(env_all, "agy")[0]["stdin"]
     named = env_all / "NAMED.md"
-    named.write_text("# Plan\n")
+    named.write_text("# Plan\n", encoding="utf-8")
     explicit = xr("plan", str(named), "--reviewer", "claude", cwd=env_all, extra_env={"CLAUDECODE": "1"})
     assert explicit.returncode == 0 and "**Same-family reviewer:** claude" in explicit.stdout
     assert r.returncode == 0
@@ -2838,7 +3147,7 @@ def test_replacement_checks_the_replaced_reviewers_findings(env_all):
             extra_env={"FAKE_REVIEW_CLAUDE": GOOD.replace("None.", "Claude finding.", 1),
                        "FAKE_REVIEW_CODEX": GOOD.replace("None.", "Codex finding.", 1)})
     assert r1.returncode == 0, r1.stderr
-    p.write_text("# Plan\nEdited\n")
+    p.write_text("# Plan\nEdited\n", encoding="utf-8")
     r2 = xr("plan", str(p), "--previous", str(env_all / "PLAN.review-1-claude+codex.md"), cwd=env_all,
             extra_env={"FAKE_EXIT_CODEX": "1"})
     assert r2.returncode == 0, r2.stderr + r2.stdout
@@ -2852,17 +3161,18 @@ def test_replacement_ignores_the_failed_reviewers_model_override(env_all):
     r1 = xr("plan", str(p), "--author-family", "claude", "--reviewer", "codex", cwd=env_all,
             extra_env={**override, "FAKE_EXIT_CODEX": "1"})
     assert r1.returncode == 0, r1.stderr + r1.stdout
-    p.write_text("# Plan\nEdited\n")
+    p.write_text("# Plan\nEdited\n", encoding="utf-8")
     r2 = xr("plan", str(p), "--previous", str(env_all / "PLAN.review-1-gemini-4-hydrogen-high.md"), cwd=env_all,
             extra_env=override)
     assert r2.returncode == 0 and "agy / gemini-4-hydrogen-high / effort high" in r2.stdout
 
 
 def test_stalled_reviewer_leaves_time_for_a_replacement(env_all):
-    r = xr("plan", str(plan(env_all)), "--author-family", "gemini", "--timeout", "10", "--pass-timeout", "4",
-           cwd=env_all, extra_env={"FAKE_SLEEP_CODEX": "30"})
+    budget = "20" if sys.platform == "win32" else "4"
+    r = xr("plan", str(plan(env_all)), "--author-family", "gemini", "--timeout", "10", "--pass-timeout", budget,
+           cwd=env_all, process_timeout=int(budget) + 16, extra_env={"FAKE_SLEEP_CODEX": "30"})
     assert r.returncode == 0, r.stderr + r.stdout
-    assert receipt_of(r)["failures"][0]["replaced_by"] == "agy" and "killed after" in progress_log(r.stderr).read_text()
+    assert receipt_of(r)["failures"][0]["replaced_by"] == "agy" and "killed after" in progress_log(r.stderr).read_text(encoding="utf-8")
 
 
 def test_pass_without_time_for_a_replacement_retries_with_the_next_reviewer(env_all, monkeypatch, capsys):
@@ -2878,7 +3188,7 @@ def test_pass_without_time_for_a_replacement_retries_with_the_next_reviewer(env_
     monkeypatch.delenv("FAKE_EXIT_CODEX")
     plain = xr("plan", str(p), "--author-family", "gemini", cwd=env_all)
     assert plain.returncode == 1 and "--retry-failed" in plain.stderr
-    again = xr(*shlex.split(step.splitlines()[1])[1:], cwd=env_all)
+    again = run_retry(step.splitlines()[1], cwd=env_all)
     assert again.returncode == 0, again.stderr
     assert receipt_of(again)["completed_reviewers"] == ["claude", "agy"]
     assert "XREVIEW-FAILED codex" in again.stderr and "replaced by agy" in again.stderr
@@ -2904,7 +3214,7 @@ def test_one_reviewer_pass_keeps_its_followup_on_that_reviewer(env_all):
     only = {"XREVIEW_EXCLUDE_VENDORS": "agy"}
     r1 = xr("plan", str(p), "--author-family", "gemini", cwd=env_all, extra_env={**only, "FAKE_EXIT_CODEX": "1"})
     assert r1.returncode == 0 and "1-reviewer mode" in r1.stdout
-    p.write_text("# Plan\nV2\n")
+    p.write_text("# Plan\nV2\n", encoding="utf-8")
     r2 = xr("plan", str(p), "--previous", str(env_all / "PLAN.review-1-claude+codex.md"), cwd=env_all, extra_env=only)
     assert r2.returncode == 0, r2.stderr + r2.stdout
     assert len(reviews(env_all, "codex")) == 1 and "1-reviewer mode" in r2.stdout
@@ -2915,8 +3225,8 @@ def test_followup_replaces_a_grok_reviewer_from_an_older_receipt(env_all):
     r1 = xr("plan", str(p), "--author-family", "claude", cwd=env_all)
     assert r1.returncode == 0
     report = env_all / "PLAN.review-1-codex+agy.md"
-    report.write_text(report.read_text().replace('"agy"', '"grok"').replace("reviewer:agy:", "reviewer:grok:"))
-    p.write_text("# Plan\nEdited\n")
+    report.write_text(report.read_text(encoding="utf-8").replace('"agy"', '"grok"').replace("reviewer:agy:", "reviewer:grok:"), encoding="utf-8")
+    p.write_text("# Plan\nEdited\n", encoding="utf-8")
     r2 = xr("plan", str(p), "--previous", str(report), cwd=env_all)
     assert r2.returncode == 0, r2.stderr
     assert receipt_of(r2)["completed_reviewers"] == ["codex", "agy"]
@@ -2933,7 +3243,7 @@ def test_grok_is_not_a_reviewer(env_all):
 def test_handoff_uses_the_next_provider_when_its_reviewer_cannot_run(env_all):
     for name, settings in (("EXCL", {"XREVIEW_EXCLUDE_VENDORS": "codex"}), ("FAIL", {"FAKE_EXIT_CODEX": "1"})):
         brief = env_all / f"{name}.md"
-        brief.write_text("# Handoff\n")
+        brief.write_text("# Handoff\n", encoding="utf-8")
         r = xr("handoff", str(brief), "--author-family", "claude", cwd=env_all, extra_env=settings)
         assert r.returncode == 0, r.stderr + r.stdout
         assert receipt_of(r)["completed_reviewers"] == ["agy"]
@@ -2961,12 +3271,12 @@ def test_usage_limit_is_recorded_skipped_by_later_passes_and_cleared_on_success(
     r = xr("plan", str(plan(env_all)), "--author-family", "claude", cwd=env_all,
            extra_env={"FAKE_EXIT_AGY": "1", "FAKE_DIAG_AGY": message})
     assert r.returncode == 0, r.stderr
-    entry = json.loads(model_note(env_all).read_text())["unavailable"]["agy"]
+    entry = json.loads(model_note(env_all).read_text(encoding="utf-8"))["unavailable"]["agy"]
     assert "Individual quota reached" in entry["reason"] and entry["until"] in r.stderr
     assert receipt_of(r)["failures"][0]["kind"] == "usage limit"
 
     later = env_all / "LATER.md"
-    later.write_text("# Plan\n")
+    later.write_text("# Plan\n", encoding="utf-8")
     skipped = xr("plan", str(later), "--author-family", "claude", cwd=env_all)
     assert skipped.returncode == 0 and len(reviews(env_all, "agy")) == 1
     assert "XREVIEW-FAILED agy" in skipped.stderr and f"back {entry['until']}" in skipped.stderr
@@ -2976,7 +3286,7 @@ def test_usage_limit_is_recorded_skipped_by_later_passes_and_cleared_on_success(
     assert module.update_model_note("agy", None) is None and module.read_model_note() == {}
     set_note(env_all, codex="2999-01-01T00:00:00+00:00", agy="2000-01-01T00:00:00+00:00")
     third = env_all / "THIRD.md"
-    third.write_text("# Plan\n")
+    third.write_text("# Plan\n", encoding="utf-8")
     ok = xr("plan", str(third), "--author-family", "claude", cwd=env_all)
     assert ok.returncode == 0 and receipt_of(ok)["completed_reviewers"] == ["claude", "agy"]
     assert set(module.read_model_note()) == {"codex"}
@@ -2986,14 +3296,14 @@ def test_unknown_reset_time_is_rechecked_after_an_hour(env_all):
     r = xr("plan", str(plan(env_all)), "--author-family", "claude", cwd=env_all,
            extra_env={"FAKE_EXIT_CODEX": "1", "FAKE_DIAG_CODEX": "HTTP 429 too many requests"})
     assert r.returncode == 0 and "return time unknown" in r.stderr
-    entry = json.loads(model_note(env_all).read_text())["unavailable"]["codex"]
+    entry = json.loads(model_note(env_all).read_text(encoding="utf-8"))["unavailable"]["codex"]
     until = load("xreview", ROOT / "bin/xreview").datetime.datetime.fromisoformat(entry["until"]).timestamp()
     assert 3000 < until - time.time() < 3700 and "reset time unknown" in entry["reason"]
 
 
 def test_prompt_echo_of_a_limit_message_is_not_a_usage_limit(env_all):
     p = env_all / "ECHO.md"
-    p.write_text("# Plan\nYou've hit your 5-hour limit · resets 9:30pm (America/Chicago)\n")
+    p.write_text("# Plan\nYou've hit your 5-hour limit · resets 9:30pm (America/Chicago)\n", encoding="utf-8")
     r = xr("plan", str(p), "--author-family", "gemini", cwd=env_all, extra_env={"FAKE_EXIT_CODEX": "1"})
     assert r.returncode == 0 and receipt_of(r)["failures"][0]["kind"] == "failed"
     assert not model_note(env_all).exists()
@@ -3006,7 +3316,7 @@ def test_author_provider_out_suggests_reassigning_and_all_out_asks(env_all):
     assert "suggest reassigning this work" in r.stderr
     set_note(env_all, **dict.fromkeys(("claude", "codex", "agy"), "2999-01-01T00:00:00+00:00"))
     other = env_all / "OTHER.md"
-    other.write_text("# Plan\n")
+    other.write_text("# Plan\n", encoding="utf-8")
     out = xr("plan", str(other), "--author-family", "claude", cwd=env_all)
     assert out.returncode == 2 and "XREVIEW-NEXT ask-user. No reviewer can run" in out.stderr
     assert all(f"{name} (known usage limit: test limit, back 2999-01-01" in out.stderr for name in ("claude", "codex", "agy"))
@@ -3021,6 +3331,12 @@ def test_author_provider_out_suggests_reassigning_and_all_out_asks(env_all):
     ("too many requests", None),
 ])
 def test_quota_reset_times(text, expected):
+    if "America/Chicago" in text:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            ZoneInfo("America/Chicago")
+        except ZoneInfoNotFoundError:
+            pytest.skip("this Python has no time zone data")
     module = load("xreview", ROOT / "bin/xreview")
     now = module.datetime.datetime(2026, 12, 1, tzinfo=module.datetime.timezone.utc)
     reset = module.quota_reset(text, now)
@@ -3030,7 +3346,7 @@ def test_quota_reset_times(text, expected):
 def test_malformed_model_note_means_nobody_is_out(env_all):
     for text in ("[]", '{"unavailable": {"agy": 3, "codex": {"until": "soon"}}}', '{"unavailable": []}'):
         model_note(env_all).parent.mkdir(parents=True, exist_ok=True)
-        model_note(env_all).write_text(text)
+        model_note(env_all).write_text(text, encoding="utf-8")
         assert load("xreview", ROOT / "bin/xreview").read_model_note() == {}
 
 
@@ -3040,7 +3356,7 @@ def test_public_report_omits_the_exact_error(env):
     r = xr("pr", "7", "--author-family", "codex", cwd=repo,
            extra_env={"FAKE_EXIT_CLAUDE": "1", "FAKE_DIAG_CLAUDE": "SECRET-DETAIL"})
     assert r.returncode == 0, r.stderr
-    comment = (env / "posted-comment.md").read_text()
+    comment = (env / "posted-comment.md").read_text(encoding="utf-8")
     assert "SECRET-DETAIL" not in comment and "**Reviewer failure:** claude (failed), replaced by codex" in comment
 
 
@@ -3090,11 +3406,12 @@ def test_unclaimed_native_request_is_replaced_through_the_cli(env_all, native_re
     assert receipt["backends"] == {"codex": "cli", "agy": "cli"}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX process signals")
 def test_watch_reports_a_killed_review(env_all):
     with start_review(env_all, ["--author-family", "codex"], FAKE_SLEEP="30") as process:
         await_review_state(process, lambda: bool(list((env_all / ".xreview-logs").glob("*.log"))))
         log = next((env_all / ".xreview-logs").glob("*.log"))
-        await_review_state(process, lambda: "xreview pid" in log.read_text())
+        await_review_state(process, lambda: "xreview pid" in log.read_text(encoding="utf-8"))
         process.kill()
         process.wait()
         watched = xr("watch", str(log), cwd=env_all)
@@ -3104,10 +3421,10 @@ def test_watch_reports_a_killed_review(env_all):
 
 def test_followup_replaces_a_reviewer_the_base_now_excludes(env_all):
     brief = env_all / "BRIEF.md"
-    brief.write_text("# Handoff\n")
+    brief.write_text("# Handoff\n", encoding="utf-8")
     r1 = xr("handoff", str(brief), "--author-family", "claude", cwd=env_all)
     assert r1.returncode == 0 and receipt_of(r1)["completed_reviewers"] == ["codex"]
-    brief.write_text("# Handoff\nEdited\n")
+    brief.write_text("# Handoff\nEdited\n", encoding="utf-8")
     r2 = xr("handoff", str(brief), "--previous", str(saved_receipt(r1)), cwd=env_all,
             extra_env={"XREVIEW_EXCLUDE_VENDORS": "codex"})
     assert r2.returncode == 0, r2.stderr
@@ -3146,7 +3463,7 @@ def test_retry_finishes_when_one_of_two_out_of_time_reviewers_has_no_replacement
     assert module.main(["plan", str(p), "--author-family", "gemini"]) == 2
     step = next_step(capsys.readouterr().err)
     monkeypatch.delenv("FAKE_EXIT")
-    again = xr(*shlex.split(step.splitlines()[1])[1:], cwd=env_all)
+    again = run_retry(step.splitlines()[1], cwd=env_all)
     assert again.returncode == 0, again.stderr
     assert receipt_of(again)["completed_reviewers"] == ["agy"] and "1-reviewer mode" in again.stdout
 
@@ -3164,17 +3481,17 @@ def test_unknown_author_is_not_replaced_until_the_family_is_given(env_all):
 def test_second_choice_native_replacement_is_tracked(env_all, native_review_spool):
     spool = native_review_spool
     brief = env_all / "PLAN.md"
-    brief.write_text("# Handoff\n")
+    brief.write_text("# Handoff\n", encoding="utf-8")
     with subprocess.Popen(
         xreview_argv("handoff", str(brief), "--author-family", "claude",
                     "--native-spool", str(spool.path), "--native-reviewer", "claude"),
-        cwd=env_all, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        cwd=env_all, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
         env={**os.environ, "FAKE_EXIT_CODEX": "1", "FAKE_EXIT_AGY": "1"},
     ) as process:
         try:
-            await_review_state(process, lambda: bool(spool.records()))
+            await_review_state(process, lambda: bool(spool.records()), timeout=12 if sys.platform == "win32" else 5)
             assert spool.records()[0]["reviewer"] == "claude"
-            states = [json.loads(f.read_text()) for f in (env_all / ".xreview-logs/xreview-cycles").glob("*.json")]
+            states = [json.loads(f.read_text(encoding="utf-8")) for f in (env_all / ".xreview-logs/xreview-cycles").glob("*.json")]
             assert any(state.get("native_spool") == str(spool.path) for state in states)
         finally:
             process.terminate()
@@ -3183,13 +3500,12 @@ def test_second_choice_native_replacement_is_tracked(env_all, native_review_spoo
 
 def test_model_note_update_keeps_other_entries_as_written(env_all):
     note = model_note(env_all)
-    note.parent.mkdir(parents=True)
-    note.write_text(json.dumps({"version": 1, "extra": 1, "unavailable": {
+    write_credential(note, json.dumps({"version": 1, "extra": 1, "unavailable": {
         "agy": {"until": "2999-01-01T00:00:00Z", "reason": "x", "by": "chief"}, "codex": 3}}))
     module = load("xreview", ROOT / "bin/xreview")
     assert set(module.read_model_note()) == {"agy"}
     assert module.update_model_note("claude", {"until": "2999-01-01T00:00:00+00:00", "reason": "y"}) is None
-    saved = json.loads(note.read_text())
+    saved = json.loads(note.read_text(encoding="utf-8"))
     assert saved["extra"] == 1 and saved["unavailable"]["agy"]["by"] == "chief" and saved["unavailable"]["codex"] == 3
 
 
@@ -3208,7 +3524,7 @@ def two_passes(env, repo, g):
     base = g("rev-parse", "main").strip()
     g("checkout", "-qb", "feature")
     for text in ("x = 2\n", "x = 3\n"):
-        (repo / "a.py").write_text(text)
+        (repo / "a.py").write_text(text, encoding="utf-8")
         g("commit", "-qam", text)
         fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
         extra = () if text == "x = 2\n" else ("--previous", str(receipt))
@@ -3220,7 +3536,7 @@ def two_passes(env, repo, g):
 
 def commit(env, repo, g, base, name="a.py", text="x = 4\n"):
     (repo / name).parent.mkdir(parents=True, exist_ok=True)
-    (repo / name).write_text(text)
+    (repo / name).write_text(text, encoding="utf-8")
     g("add", "-A"); g("commit", "-qm", f"change {name}")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
 
@@ -3228,7 +3544,7 @@ def commit(env, repo, g, base, name="a.py", text="x = 4\n"):
 def diff_pass(env, repo, g):
     base = g("rev-parse", "main").strip()
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
     g("commit", "-qam", "work")
     result = xr("diff", "--base", "main", cwd=repo)
     assert result.returncode == 0, result.stderr
@@ -3241,7 +3557,7 @@ def test_post_records_a_covering_diff_pass_as_the_prs_first_pass(env):
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     posted = xr("post", str(receipt), "7", cwd=repo)
     assert posted.returncode == 0, posted.stderr
-    comment = (env / "posted-comment.md").read_text()
+    comment = (env / "posted-comment.md").read_text(encoding="utf-8")
     assert "the PR's current head" in comment and "Progress log" not in comment and "xreview:receipt" not in comment
     twice = xr("post", str(receipt), "7", cwd=repo)
     assert twice.returncode == 1 and "already posted" in twice.stderr
@@ -3259,7 +3575,7 @@ def test_post_accepts_an_equal_diff_on_another_commit(env):
     g("commit", "-q", "--amend", "-m", "reworded")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     posted = xr("post", str(receipt), "7", cwd=repo)
-    assert posted.returncode == 0 and "Its diff equals the PR's diff" in (env / "posted-comment.md").read_text()
+    assert posted.returncode == 0 and "Its diff equals the PR's diff" in (env / "posted-comment.md").read_text(encoding="utf-8")
 
 
 def test_post_of_an_older_pass_says_it_does_not_cover_the_head(env):
@@ -3267,7 +3583,7 @@ def test_post_of_an_older_pass_says_it_does_not_cover_the_head(env):
     base, receipt = diff_pass(env, repo, g)
     commit(env, repo, g, base)
     posted = xr("post", str(receipt), "7", cwd=repo)
-    assert posted.returncode == 0 and "does not cover the PR's current head" in (env / "posted-comment.md").read_text()
+    assert posted.returncode == 0 and "does not cover the PR's current head" in (env / "posted-comment.md").read_text(encoding="utf-8")
     first = xr("pr", "7", "--no-post", cwd=repo)
     assert first.returncode == 0, first.stderr
 
@@ -3285,13 +3601,13 @@ def test_post_beside_an_existing_pr_cycle_only_publishes_and_never_twice(env):
     repo, g = make_repo(env)
     base = g("rev-parse", "main").strip()
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n"); g("commit", "-qam", "work")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8"); g("commit", "-qam", "work")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     own = xr("pr", "7", "--no-post", cwd=repo)
     assert own.returncode == 0, own.stderr
     receipt = saved_receipt(xr("diff", "--base", "main", cwd=repo))
     posted = xr("post", str(receipt), "7", cwd=repo)
-    assert posted.returncode == 0 and "continues separately" in (env / "posted-comment.md").read_text()
+    assert posted.returncode == 0 and "continues separately" in (env / "posted-comment.md").read_text(encoding="utf-8")
     commit(env, repo, g, base)
     assert xr("pr", "7", "--no-post", "--previous", str(saved_receipt(own)), cwd=repo).returncode == 0
     assert xr("post", str(receipt), "7", cwd=repo).returncode == 1
@@ -3302,7 +3618,7 @@ def test_post_does_not_count_a_reviewer_the_pr_base_excludes(env):
     base, receipt = diff_pass(env, repo, g)
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     posted = xr("post", str(receipt), "7", cwd=repo, extra_env={"XREVIEW_EXCLUDE_VENDORS": "claude"})
-    assert posted.returncode == 0 and "excludes claude" in (env / "posted-comment.md").read_text()
+    assert posted.returncode == 0 and "excludes claude" in (env / "posted-comment.md").read_text(encoding="utf-8")
     fresh = xr("pr", "7", "--no-post", cwd=repo)
     assert fresh.returncode == 0, fresh.stderr
 
@@ -3311,9 +3627,9 @@ def test_followup_continues_a_diff_cycle_after_a_base_merge(env):
     repo, g = make_repo(env)
     base, first = diff_pass(env, repo, g)
     g("checkout", "-q", "main")
-    (repo / "other.py").write_text("y = 1\n"); g("add", "."); g("commit", "-qm", "base")
+    (repo / "other.py").write_text("y = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "base")
     g("checkout", "-q", "feature"); g("merge", "-q", "--no-edit", "main")
-    (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("commit", "-qam", "fix")
     second = xr("diff", "--base", "main", "--previous", str(first), cwd=repo)
     assert second.returncode == 0, second.stderr
     assert receipt_of(second)["pass_number"] == 2
@@ -3325,15 +3641,15 @@ def test_pinned_followup_continues_after_a_base_merge(env_all):
     repo, g = make_repo(env_all)
     base = g("rev-parse", "main").strip()
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n"); g("commit", "-qam", "work")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8"); g("commit", "-qam", "work")
     args = ("--author-family", "gemini", "--no-post")
     first = xr("diff", "--base", base, "--pr-head", g("rev-parse", "HEAD").strip(), *args, cwd=repo)
     assert first.returncode == 0, first.stderr
     g("checkout", "-q", "main")
-    (repo / "other.py").write_text("y = 1\n"); g("add", "."); g("commit", "-qm", "base")
+    (repo / "other.py").write_text("y = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "base")
     moved = g("rev-parse", "HEAD").strip()
     g("checkout", "-q", "feature"); g("merge", "-q", "--no-edit", "main")
-    (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("commit", "-qam", "fix")
     second = xr("diff", "--base", moved, "--pr-head", g("rev-parse", "HEAD").strip(), *args,
                 "--previous", str(saved_receipt(first)), cwd=repo)
     assert second.returncode == 0, second.stderr
@@ -3344,9 +3660,9 @@ def test_explicit_opencode_diff_pass_does_not_block_the_pr_pass(env):
     repo, g = make_repo(env)
     base, receipt = diff_pass(env, repo, g)
     module = load("xreview", ROOT / "bin/xreview")
-    data = module.parse_receipt(receipt.read_text())
+    data = module.parse_receipt(receipt.read_text(encoding="utf-8"))
     data["slot"] = "opencode-extra"
-    receipt.write_text(module.RECEIPT_LINE_RE.sub(lambda _: f"<!-- xreview:receipt:{json.dumps(data)} -->\n", receipt.read_text()))
+    receipt.write_text(module.RECEIPT_LINE_RE.sub(lambda _: f"<!-- xreview:receipt:{json.dumps(data)} -->\n", receipt.read_text(encoding="utf-8")), encoding="utf-8")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     assert xr("pr", "7", "--no-post", cwd=repo).returncode == 0
 
@@ -3367,11 +3683,11 @@ def test_post_timeout_reports_an_unconfirmed_comment(env):
 def test_post_cannot_cover_an_edit_moved_between_identical_blocks(env):
     repo, g = make_repo(env)
     block = "def same():\n    a = 1\n    b = 2\n    c = 3\n    return a\n\n\n"
-    (repo / "blocks.py").write_text(block * 6)
+    (repo / "blocks.py").write_text(block * 6, encoding="utf-8")
     g("add", "."); g("commit", "-qm", "blocks")
     g("checkout", "-qb", "feature")
     lines = block * 6
-    (repo / "blocks.py").write_text(lines.replace("b = 2", "b = 9", 2).replace("b = 9", "b = 2", 1)); g("commit", "-qam", "second")
+    (repo / "blocks.py").write_text(lines.replace("b = 2", "b = 9", 2).replace("b = 9", "b = 2", 1), encoding="utf-8"); g("commit", "-qam", "second")
     result = xr("diff", "--base", "main", cwd=repo)
     assert result.returncode == 0, result.stderr
 
@@ -3379,11 +3695,11 @@ def test_post_cannot_cover_an_edit_moved_between_identical_blocks(env):
     g("commit", "--allow-empty", "-qm", "advance base")
     new_base = g("rev-parse", "HEAD").strip()
     g("checkout", "-qB", "feature", new_base)
-    (repo / "blocks.py").write_text(lines.replace("b = 2", "b = 9", 4).replace("b = 9", "b = 2", 3)); g("commit", "-qam", "fourth")
+    (repo / "blocks.py").write_text(lines.replace("b = 2", "b = 9", 4).replace("b = 9", "b = 2", 3), encoding="utf-8"); g("commit", "-qam", "fourth")
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=new_base)
     posted = xr("post", str(saved_receipt(result)), "7", cwd=repo)
     assert posted.returncode == 0, posted.stderr
-    assert "does not cover the PR's current head" in (env / "posted-comment.md").read_text()
+    assert "does not cover the PR's current head" in (env / "posted-comment.md").read_text(encoding="utf-8")
 
 
 def test_post_of_an_older_pass_is_refused_the_second_time(env):
@@ -3400,7 +3716,7 @@ def test_post_of_the_same_cycles_followup_advances_the_pr_cycle(env):
     base, first = diff_pass(env, repo, g)
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     assert xr("post", str(first), "7", cwd=repo).returncode == 0
-    (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("commit", "-qam", "fix")
     second = xr("diff", "--base", "main", "--previous", str(first), cwd=repo)
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     posted = xr("post", str(saved_receipt(second)), "7", cwd=repo)
@@ -3414,17 +3730,19 @@ def test_pr_pass_asks_for_an_unposted_diff_pass_on_the_same_head(env):
     base, receipt = diff_pass(env, repo, g)
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     r = xr("pr", "7", "--no-post", cwd=repo)
-    assert r.returncode == 1 and f"xreview post {receipt} 7" in r.stderr
+    module = load("xreview", ROOT / "bin/xreview")
+    assert r.returncode == 1 and f"xreview post {module.shell_quote(str(receipt))} 7" in r.stderr
 
 
 def set_pass(repo, number, state="followup_completed"):
     path = next(p for p in (repo / ".git/info/xreview-cycles").glob("*.json"))
-    path.write_text(json.dumps({**json.loads(path.read_text()), "pass_number": number, "state": state}))
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "pass_number": number, "state": state}), encoding="utf-8")
     return path
 
 
 def user_reset(repo, command=None):
     """Type the reset confirmation at a terminal, as the user does."""
+    import pty
     leader, follower = pty.openpty()
     try:
         os.write(leader, b"reset\n")
@@ -3432,7 +3750,7 @@ def user_reset(repo, command=None):
         if command:  # run the printed line from elsewhere, with this checkout's xreview
             argv = ["sh", "-c", f'xreview() {{ {shlex.join(argv[:2])} "$@"; }}; {command}']
         return subprocess.run(argv, cwd="/" if command else repo,
-                              stdin=follower, stdout=follower, stderr=subprocess.PIPE, text=True, timeout=20)
+                              stdin=follower, stdout=follower, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", timeout=20)
     finally:
         os.close(leader)
         os.close(follower)
@@ -3444,6 +3762,7 @@ def printed_reset(result):
     return lines[0].partition(": ")[2]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the POSIX PTY reset flow")
 def test_the_limit_prints_a_reset_command_that_works_for_a_pr(env):
     repo, g = make_repo(env)
     _, receipt = two_passes(env, repo, g)
@@ -3456,16 +3775,17 @@ def test_the_limit_prints_a_reset_command_that_works_for_a_pr(env):
     assert fresh.returncode == 0 and "XREVIEW-RESET-COMMAND" not in fresh.stderr, fresh.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the POSIX PTY reset flow")
 def test_the_limit_prints_a_reset_command_that_works_for_a_diff(env):
     repo, g = make_repo(env)
     base, first = diff_pass(env, repo, g)
-    (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("commit", "-qam", "fix")
     second = xr("diff", "--base", "main", "--previous", str(first), cwd=repo)
     assert second.returncode == 0 and "XREVIEW-RESET-COMMAND" not in second.stderr
     refused = xr("diff", "--base", "main", cwd=repo)
     assert refused.returncode == 1 and "rare exception" in refused.stderr
     g("checkout", "-q", "main")
-    (repo / "other.py").write_text("y = 1\n"); g("add", "."); g("commit", "-qm", "base")
+    (repo / "other.py").write_text("y = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "base")
     g("checkout", "-q", "feature"); g("merge", "-q", "--no-edit", "main")
     moved = xr("diff", "--base", "main", "--previous", str(first), cwd=repo)
     assert printed_reset(moved) == printed_reset(refused) and f"--base {base}" in printed_reset(moved)
@@ -3478,29 +3798,31 @@ def test_the_limit_prints_a_reset_command_that_works_for_a_diff(env):
     assert done.returncode == 0 and "already clean" not in done.stderr, done.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the POSIX PTY reset flow")
 def test_the_limit_prints_a_reset_command_that_works_for_a_plan(env, tmp_path):
     folder = tmp_path / "it's a plan"
     folder.mkdir()
     target = plan(folder)
     xr("plan", str(target), cwd=tmp_path)
     earlier = next(folder.glob("*.review-*.md"))
-    target.write_text("# Plan\nDo the other thing.\n")
+    target.write_text("# Plan\nDo the other thing.\n", encoding="utf-8")
     assert xr("plan", str(target), "--previous", str(earlier), cwd=tmp_path).returncode == 0
     done = user_reset(tmp_path, printed_reset(xr("plan", str(target), cwd=tmp_path)))
     assert done.returncode == 0 and "already clean" not in done.stderr, done.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the POSIX PTY reset flow")
 def test_posting_an_older_pass_does_not_use_up_a_reset(env):
     repo, g = make_repo(env)
     base, first = diff_pass(env, repo, g)
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     assert xr("post", str(first), "7", cwd=repo).returncode == 0
-    (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("commit", "-qam", "fix")
     second = saved_receipt(xr("diff", "--base", "main", "--previous", str(first), cwd=repo))
     fake_gh(env, head=g("rev-parse", "HEAD").strip(), base=base)
     reset = user_reset(repo)
     assert reset.returncode == 0, reset.stderr
-    record = json.loads(next(p for p in (repo / ".git/info/xreview-cycles").glob("*.json") if "reset_at" in p.read_text()).read_text())
+    record = json.loads(next(p for p in (repo / ".git/info/xreview-cycles").glob("*.json") if "reset_at" in p.read_text(encoding="utf-8")).read_text(encoding="utf-8"))
     assert record["state"] == "none" and len(record["posted_receipts"]) == 1
     os.utime(second)  # a copied receipt has a newer file time
     posted = xr("post", str(second), "7", cwd=repo)
@@ -3513,19 +3835,20 @@ def test_a_retarget_starts_over_a_cycle_past_two_passes(env):
     repo, g = make_repo(env)
     base, _ = two_passes(env, repo, g)
     path = set_pass(repo, 4)
-    record = json.loads(path.read_text())
+    record = json.loads(path.read_text(encoding="utf-8"))
     record["pr_review"]["base_name"] = "release"
-    path.write_text(json.dumps(record))
+    path.write_text(json.dumps(record), encoding="utf-8")
     fresh = xr("pr", "7", "--no-post", cwd=repo)
     assert fresh.returncode == 0 and receipt_of(fresh)["pass_number"] == 1, fresh.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises the POSIX PTY reset flow")
 def test_changed_code_after_two_passes_is_refused_until_the_user_resets(env):
     repo, g = make_repo(env)
     base, receipt = two_passes(env, repo, g)
     commit(env, repo, g, base)
     count = len(calls(env))
-    first = receipt_of(type("R", (), {"stdout": receipt.read_text()}))["pass1_report_path"]
+    first = receipt_of(type("R", (), {"stdout": receipt.read_text(encoding="utf-8")}))["pass1_report_path"]
     for extra in ((), ("--previous", str(receipt)), ("--previous", first), ("--retry-failed", str(receipt))):
         refused = xr("pr", "7", "--no-post", *extra, cwd=repo)
         assert refused.returncode == 1, refused.stderr
@@ -3543,29 +3866,29 @@ def test_changed_code_after_two_passes_is_refused_until_the_user_resets(env):
 def test_a_cycle_past_two_passes_under_the_old_rule_needs_a_reset(env, state):
     repo, g = make_repo(env)
     base, receipt = two_passes(env, repo, g)
-    first = receipt_of(type("R", (), {"stdout": receipt.read_text()}))["pass1_report_path"]
+    first = receipt_of(type("R", (), {"stdout": receipt.read_text(encoding="utf-8")}))["pass1_report_path"]
     module = load("xreview", ROOT / "bin/xreview")
-    data = {**module.parse_receipt(receipt.read_text()), "pass_number": 4, "status": "failed", "failed_reviewers": ["claude"]}
-    receipt.write_text(module.RECEIPT_LINE_RE.sub(lambda _: f"<!-- xreview:receipt:{json.dumps(data)} -->\n", receipt.read_text()))
+    data = {**module.parse_receipt(receipt.read_text(encoding="utf-8")), "pass_number": 4, "status": "failed", "failed_reviewers": ["claude"]}
+    receipt.write_text(module.RECEIPT_LINE_RE.sub(lambda _: f"<!-- xreview:receipt:{json.dumps(data)} -->\n", receipt.read_text(encoding="utf-8")), encoding="utf-8")
     record = set_pass(repo, 4, state)
-    before, count = record.read_text(), len(calls(env))
+    before, count = record.read_text(encoding="utf-8"), len(calls(env))
     for extra in ((), ("--previous", first), ("--retry-failed", str(receipt))):
         refused = xr("pr", "7", "--no-post", *extra, cwd=repo)
         assert refused.returncode == 1 and "2-pass review limit" in refused.stderr, refused.stderr
     commit(env, repo, g, base)
     moved = xr("pr", "7", "--no-post", "--previous", first, cwd=repo)
     assert moved.returncode == 1 and "2-pass review limit" in moved.stderr
-    assert len(calls(env)) == count and record.read_text() == before
+    assert len(calls(env)) == count and record.read_text(encoding="utf-8") == before
 
 
 def test_base_update_that_changes_the_diff_of_an_unchanged_head_uses_the_followup(env):
     repo, g = make_repo(env)
-    (repo / "b.py").write_text("y = 1\n"); g("add", "."); g("commit", "-qm", "b")
+    (repo / "b.py").write_text("y = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "b")
     older = g("rev-parse", "HEAD").strip()
-    (repo / "b.py").write_text("y = 2\n"); g("commit", "-qam", "newer base")
+    (repo / "b.py").write_text("y = 2\n", encoding="utf-8"); g("commit", "-qam", "newer base")
     newer = g("rev-parse", "HEAD").strip()
     g("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n"); g("commit", "-qam", "work")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8"); g("commit", "-qam", "work")
     head = g("rev-parse", "HEAD").strip()
     fake_gh(env, head=head, base=newer)
     first = xr("pr", "7", "--no-post", cwd=repo)
@@ -3582,13 +3905,13 @@ def test_base_update_that_changes_the_diff_of_an_unchanged_head_uses_the_followu
 def test_diff_cycle_at_the_limit_stays_there_after_a_base_merge(env):
     repo, g = make_repo(env)
     base, first = diff_pass(env, repo, g)
-    (repo / "a.py").write_text("x = 3\n"); g("commit", "-qam", "fix")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8"); g("commit", "-qam", "fix")
     second = xr("diff", "--base", "main", "--previous", str(first), cwd=repo)
     assert second.returncode == 0, second.stderr
     g("checkout", "-q", "main")
-    (repo / "other.py").write_text("y = 1\n"); g("add", "."); g("commit", "-qm", "base")
+    (repo / "other.py").write_text("y = 1\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "base")
     g("checkout", "-q", "feature"); g("merge", "-q", "--no-edit", "main")
-    (repo / "a.py").write_text("x = 4\n"); g("commit", "-qam", "more")
+    (repo / "a.py").write_text("x = 4\n", encoding="utf-8"); g("commit", "-qam", "more")
     for receipt in (first, saved_receipt(second)):
         third = xr("diff", "--base", "main", "--previous", str(receipt), cwd=repo)
         assert third.returncode == 1 and "2-pass review limit" in third.stderr
@@ -3599,9 +3922,9 @@ def test_a_diff_followup_run_after_a_base_merge_still_counts_after_the_next_one(
     base, first = diff_pass(env, repo, g)
     for number in (1, 2):
         g("checkout", "-q", "main")
-        (repo / "other.py").write_text(f"y = {number}\n"); g("add", "."); g("commit", "-qm", "base")
+        (repo / "other.py").write_text(f"y = {number}\n", encoding="utf-8"); g("add", "."); g("commit", "-qm", "base")
         g("checkout", "-q", "feature"); g("merge", "-q", "--no-edit", "main")
-        (repo / "a.py").write_text(f"x = {number + 2}\n"); g("commit", "-qam", "fix")
+        (repo / "a.py").write_text(f"x = {number + 2}\n", encoding="utf-8"); g("commit", "-qam", "fix")
         result = xr("diff", "--base", "main", "--previous", str(first), cwd=repo)
         assert result.returncode == number - 1, result.stderr
     assert "2-pass review limit" in result.stderr
@@ -3612,11 +3935,11 @@ def test_saved_plan_snapshot_round_trips_literal_markers(env, legacy):
     module = load("xreview", ROOT / "bin/xreview")
     target = plan(env)
     original = f"# Plan\n{module.SNAP_CLOSE}{module.SNAP_END}\n{module.SNAP_START}\nRevise this step"
-    target.write_text(original)
+    target.write_text(original, encoding="utf-8")
     first = xr("plan", str(target), "--reviewer", "claude", "--brief", "Author's brief", cwd=env)
     assert first.returncode == 0, first.stderr
     receipt = saved_receipt(first)
-    content = receipt.read_text()
+    content = receipt.read_text(encoding="utf-8")
     metadata = module.parse_receipt(content)
     assert module.saved_snapshot(content)[1] == original
     prompt = stdin_of_last_review(env)["stdin"]
@@ -3631,9 +3954,9 @@ def test_saved_plan_snapshot_round_trips_literal_markers(env, legacy):
         assert prefix.startswith("<!-- xreview:receipt:")
         body = body[:body.index("<!-- xreview:untrusted-data:plan-as-reviewed:")]
         legacy_snapshot = module.SNAP_OPEN.format(label="Plan") + original + module.SNAP_CLOSE
-        receipt.write_text(f"<!-- xreview:receipt:{json.dumps(metadata)} -->\n{body}{start}\n{legacy_snapshot}{end}\n")
-        assert module.saved_snapshot(receipt.read_text())[1] == original
-    target.write_text(original.replace("Revise this step", "Revised step"))
+        receipt.write_text(f"<!-- xreview:receipt:{json.dumps(metadata)} -->\n{body}{start}\n{legacy_snapshot}{end}\n", encoding="utf-8")
+        assert module.saved_snapshot(receipt.read_text(encoding="utf-8"))[1] == original
+    target.write_text(original.replace("Revise this step", "Revised step"), encoding="utf-8")
     followup = xr("plan", str(target), "--previous", str(receipt), cwd=env)
     assert followup.returncode == 0, followup.stderr
     prompt = stdin_of_last_review(env)["stdin"]
@@ -3676,7 +3999,7 @@ def test_antigravity_model_family_exclusion_applies_at_dispatch(env_all, phase):
                      "--retry-model", "agy=claude-opus-5-5-medium")
         else:
             assert first.returncode == 0, first.stderr
-            target.write_text("# Revised plan\n")
+            target.write_text("# Revised plan\n", encoding="utf-8")
             args += ("--previous", str(saved_receipt(first)))
     before = len(reviews(env_all, "agy"))
     blocked = xr(*args, cwd=env_all, extra_env={**model, "XREVIEW_EXCLUDE_VENDORS": "claude,codex"})
@@ -3713,7 +4036,7 @@ def test_corrupt_cycle_state_refuses_another_pass(env, raw):
     first = xr("plan", str(target), "--reviewer", "claude", cwd=env)
     assert first.returncode == 0, first.stderr
     state = next((env / ".xreview-logs/xreview-cycles").glob("*.json"))
-    state.write_text(raw)
+    state.write_text(raw, encoding="utf-8")
     second = xr("plan", str(target), "--reviewer", "claude", cwd=env)
     assert second.returncode == 1 and "cannot read cycle state" in second.stderr
     assert len(reviews(env, "claude")) == 1
@@ -3726,14 +4049,21 @@ def test_temporary_cycle_directory_must_be_private_and_not_a_symlink(tmp_path, m
     monkeypatch.chdir(tmp_path)
     args = module.argparse.Namespace(mode="diff")
     _, cycles = module.resolve_dirs(args)
-    assert cycles.stat().st_mode & 0o777 == 0o700
-    cycles.chmod(0o755)
+    assert_private_directory(cycles)
+    if sys.platform == "win32":
+        cycles.rmdir()
+        cycles.mkdir()
+    else:
+        cycles.chmod(0o755)
     with pytest.raises(SystemExit):
         module.resolve_dirs(args)
     cycles.rmdir()
     other = tmp_path / "other"
     other.mkdir(mode=0o700)
-    cycles.symlink_to(other, target_is_directory=True)
+    if sys.platform == "win32":
+        module.platform.create_directory_link(cycles.parent, cycles.name, other)
+    else:
+        cycles.symlink_to(other, target_is_directory=True)
     with pytest.raises(SystemExit):
         module.resolve_dirs(args)
 
@@ -3742,7 +4072,7 @@ def test_snapshot_rejects_renamed_path_collisions(tmp_path):
     module = load("xreview", ROOT / "bin/xreview")
     repo, git = make_repo(tmp_path)
     for name in ("AGENTS.md", "AGENTS.md.reviewed-data"):
-        (repo / name).write_text(name)
+        (repo / name).write_text(name, encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "add colliding files")
     parent = tmp_path / "snapshot"
@@ -3769,11 +4099,12 @@ def test_patch_digest_caps_input(tmp_path):
     assert result.returncode == 2 and b"patch exceeds" in result.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="checks mode 0600 and POSIX symlink refusal")
 def test_opencode_config_rejects_readable_and_symlinked_credentials(tmp_path):
     module = load("xreview", ROOT / "bin/xreview")
     config = tmp_path / "opencode.json"
     config.write_text(json.dumps({"ANTHROPIC_BASE_URL": module.OPENCODE_GO_BASE_URL,
-                                  "ANTHROPIC_AUTH_TOKEN": "fixture"}))
+                                  "ANTHROPIC_AUTH_TOKEN": "fixture"}), encoding="utf-8")
     config.chmod(0o644)
     assert "mode 0600" in module._load_opencode_go_file(config)[2]
     config.chmod(0o600)
@@ -3787,14 +4118,14 @@ def test_moved_diff_cycle_locks_the_source_before_followup(env):
     module = load("xreview", ROOT / "bin/xreview")
     repo, git = make_repo(env)
     git("checkout", "-qb", "feature")
-    (repo / "a.py").write_text("x = 2\n")
+    (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
     git("commit", "-qam", "pass one")
     first = xr("diff", "--base", "main", "--reviewer", "claude", cwd=repo)
     assert first.returncode == 0, first.stderr
     source = next((repo / ".git/info/xreview-cycles").glob("*.json"))
-    (source.parent / "unrelated.json").write_text("{")
+    (source.parent / "unrelated.json").write_text("{", encoding="utf-8")
     git("branch", "-f", "main", "HEAD")
-    (repo / "a.py").write_text("x = 3\n")
+    (repo / "a.py").write_text("x = 3\n", encoding="utf-8")
     git("commit", "-qam", "follow-up")
     args = ("diff", "--base", "main", "--previous", str(saved_receipt(first)))
     lock = module.CycleLock(source.parent, source.stem)
@@ -3802,13 +4133,13 @@ def test_moved_diff_cycle_locks_the_source_before_followup(env):
     try:
         blocked = xr(*args, cwd=repo)
         assert blocked.returncode == 1 and "another xreview is currently running" in blocked.stderr
-        assert "moved_to" not in json.loads(source.read_text())
+        assert "moved_to" not in json.loads(source.read_text(encoding="utf-8"))
         assert len(reviews(env, "claude")) == 1
     finally:
         lock.release()
     result = xr(*args, cwd=repo)
     assert result.returncode == 0, result.stderr
-    assert json.loads(source.read_text())["moved_to"]
+    assert json.loads(source.read_text(encoding="utf-8"))["moved_to"]
 
 
 @pytest.mark.parametrize("model", ["opus[1m]", "claude-sonnet-4-6[1m]"])
@@ -3823,6 +4154,7 @@ def test_claude_context_selector_survives_resolution_and_receipt_retry(env, mode
     assert receipt_of(result)["models"] == {"claude": model}
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="changes POSIX group mode bits")
 def test_nonprivate_regular_cycle_directory_cannot_be_group_writable(env):
     target = plan(env)
     cycles = env / ".xreview-logs/xreview-cycles"
@@ -3845,7 +4177,7 @@ def test_snapshot_keeps_selected_plan_from_a_stripped_directory(tmp_path, case):
     plan_path = (tmp_path / "external/PLAN.md" if case == "external_collision"
                  else repo / ".claude/plans/PLAN.md")
     plan_path.parent.mkdir(parents=True)
-    plan_path.write_text("# Plan\n")
+    plan_path.write_text("# Plan\n", encoding="utf-8")
     parent = tmp_path / "snapshot"
     parent.mkdir()
     try:
@@ -3858,9 +4190,15 @@ def test_snapshot_keeps_selected_plan_from_a_stripped_directory(tmp_path, case):
         workspace, _ = module.populate_sanitized_snapshot(parent, repo, commit_sha="HEAD",
                                                            plan_file=plan_path, plan_text="# Plan\n")
         restored = workspace / plan_path.name
-        assert restored.read_text() == "# Plan\n"
-        assert restored.stat().st_mode & 0o777 == 0o400
-        assert workspace.stat().st_mode & 0o777 == 0o500
+        assert restored.read_text(encoding="utf-8") == "# Plan\n"
+        if sys.platform == "win32":
+            with pytest.raises(PermissionError):
+                restored.write_bytes(b"blocked")
+            with pytest.raises(PermissionError):
+                (workspace / "new").write_bytes(b"blocked")
+        else:
+            assert restored.stat().st_mode & 0o777 == 0o400
+            assert workspace.stat().st_mode & 0o777 == 0o500
         assert not (workspace / ".claude").exists()
     finally:
         module.cleanup_snapshot(parent)
@@ -3870,7 +4208,7 @@ def test_snapshot_keeps_selected_plan_from_a_stripped_directory(tmp_path, case):
 def test_invalid_heartbeat_intervals_use_default(tmp_path, monkeypatch, value):
     module = load("xreview", ROOT / "bin/xreview")
     monkeypatch.setenv("XREVIEW_HEARTBEAT", value)
-    progress = module.Progress("test", tmp_path, ())
+    progress = module.Progress("test", tmp_path / "progress", ())
 
     class Stop:
         def wait(self, interval):

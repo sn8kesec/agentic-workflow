@@ -10,7 +10,7 @@ Each zip's top level is the skill folder itself, which is what claude.ai's
 Customize > Skills > upload expects. Zips are reproducible: same files in,
 same bytes out.
 """
-import glob, hashlib, re, sys, zipfile
+import glob, hashlib, os, re, sys, zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,12 +32,28 @@ def frontmatter(text):
     return out
 
 
+def is_link(path):
+    return path.is_symlink() or (sys.platform == "win32" and path.is_junction())
+
+
 def skill_entries(skill):
-    if skill.is_symlink():
+    if is_link(skill):
         raise ValueError(f"{skill.name}: skill directory is a symlink")
+    if sys.platform == "win32":
+        entries = []
+        for directory, dirs, files in os.walk(skill, followlinks=False):
+            dirs[:] = [name for name in dirs if name not in SKIP]
+            for name in (*dirs, *files):
+                if name in SKIP:
+                    continue
+                path = Path(directory) / name
+                if is_link(path):
+                    raise ValueError(f"{skill.name}: symlink or junction {path.relative_to(skill)} is not supported")
+                entries.append(path)
+        return sorted(entries, key=lambda path: path.relative_to(skill).parts)
     entries = sorted(p for p in skill.rglob("*") if not SKIP.intersection(p.relative_to(skill).parts))
     for path in entries:
-        if path.is_symlink():
+        if is_link(path):
             raise ValueError(f"{skill.name}: symlink {path.relative_to(skill)} is not supported")
     return entries
 
@@ -54,7 +70,7 @@ def validate(skill):
     errors, md = [], skill / "SKILL.md"
     if not md.is_file():
         return [f"{skill.name}: missing SKILL.md"]
-    fm = frontmatter(md.read_text())
+    fm = frontmatter(md.read_text(encoding="utf-8"))
     if fm is None:
         return [f"{skill.name}: SKILL.md has no --- frontmatter block"]
     name, desc = fm.get("name", ""), fm.get("description", "")
@@ -78,6 +94,7 @@ def build(skill):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for p in members:
             info = zipfile.ZipInfo(f"{skill.name}/{p.relative_to(skill).as_posix()}", (1980, 1, 1, 0, 0, 0))
+            info.create_system = 3  # Store the entry's Unix permission mask on every platform.
             info.external_attr = (0o755 if p.stat().st_mode & 0o111 else 0o644) << 16
             z.writestr(info, p.read_bytes(), zipfile.ZIP_DEFLATED)
     return out
@@ -121,4 +138,7 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main(sys.argv[1:]))

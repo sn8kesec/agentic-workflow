@@ -1,7 +1,10 @@
 """bin/install (Codex links, session-start hooks, clone checks) and bin/refresh."""
-import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys
-from pathlib import Path
+import base64, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, sys
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 import pytest
+from conftest import profile_env
+from windows_test_support import set_profile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,7 +24,8 @@ def inst(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.setenv("PATH", f"{home / '.local/bin'}:/usr/bin:/bin")  # PATH already set up
+    tools = os.environ["PATH"] if sys.platform == "win32" else "/usr/bin:/bin"
+    monkeypatch.setenv("PATH", os.pathsep.join((str(home / ".local/bin"), tools)))
     m = load(f"inst_{tmp_path.name}", ROOT / "bin/install")
     monkeypatch.setattr(m, "HOME", home)
     monkeypatch.setattr(m, "REQUIRE_INSTALL_CLONE", False)
@@ -30,10 +34,22 @@ def inst(tmp_path, monkeypatch):
     return m, home
 
 
+def is_skill_link(path):
+    return path.is_symlink() or (sys.platform == "win32" and path.is_junction())
+
+
+def remove_skill_link(path):
+    if sys.platform == "win32" and path.is_junction():
+        path.rmdir()
+    else:
+        path.unlink()
+
+
 def skill_names():
     return sorted(p.name for p in (ROOT / "plugins/my-skills/skills").iterdir() if (p / "SKILL.md").is_file())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_codex_links_every_skill_and_cleans_up_stale_ones(inst):
     m, home = inst
     agents = home / ".agents/skills"
@@ -59,13 +75,13 @@ def test_claude_hook_is_merged_into_settings_and_idempotent(inst):
     settings.parent.mkdir(parents=True)
     settings.write_text(json.dumps({"env": {"A": "1"}, "hooks": {"SessionStart": [
         {"hooks": [{"type": "command", "command": "echo mine"}]},
-        {"hooks": [{"type": "command", "command": str(ROOT / "bin/refresh")}]},
+        {"hooks": [{"type": "command", "command": m.refresh_command()}]},
         {"hooks": [{"type": "command", "command": "~/.claude-skills/bin/refresh && ~/bin/session-audit"}]}]}}))
     m.main(["--apply"])
     data = json.loads(settings.read_text())
     cmds = [h["command"] for g in data["hooks"]["SessionStart"] for h in g["hooks"]]
     assert data["env"] == {"A": "1"} and "echo mine" in cmds
-    assert cmds.count(str(ROOT / "bin/refresh")) == 1
+    assert cmds.count(m.refresh_command()) == 1
     assert "~/.claude-skills/bin/refresh && ~/bin/session-audit" in cmds  # the user's compound hook survives
     before = settings.read_text()
     m.main(["--apply"])
@@ -97,6 +113,101 @@ def test_plan_review_opt_out_survives_install(inst, monkeypatch):
         assert [g["matcher"] for g in data["hooks"]["PreToolUse"]] == ["Bash", "ExitPlanMode"]
 
 
+
+
+def test_windows_saved_commands_quote_paths_and_replace_old_commands(inst, monkeypatch):
+    m, home = inst
+    monkeypatch.setattr(m, "platform", SimpleNamespace(**{**vars(m.platform), "WINDOWS": True}))
+    if sys.platform != "win32":
+        from tempfile import mkstemp
+
+        monkeypatch.setattr(m.platform, "stage_settings_file", lambda path: mkstemp(dir=path.parent), raising=False)
+
+        def executable_words(words):
+            found = shutil.which(words[0])
+            if not found:
+                raise FileNotFoundError(words[0])
+            return [found, *words[1:]]
+
+        monkeypatch.setattr(m.platform, "executable_words", executable_words, raising=False)
+    executable = r"C:\Program Files\Zoë's ‘Python’‚‛\python.exe"
+    monkeypatch.setattr(m.sys, "executable", executable)
+    home = home / "李's ‘Profile’‚‛"
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+
+    def check_command(command, script, *args):
+        prefix, payload = command.rsplit(" -NoProfile -EncodedCommand ", 1)
+        assert prefix == PureWindowsPath(m.platform.system_powershell()).as_posix()
+        code = base64.b64decode(payload).decode("utf-16-le")
+        assert r"$s.FileName='C:\Program Files\Zoë''s ‘‘Python’’‚‚‛‛\python.exe';" in code
+        argument_line = subprocess.list2cmdline(["-X", "utf8", str(script), *args])
+        escaped = (argument_line.replace("'", "''").replace("‘", "‘‘").replace("’", "’’")
+                   .replace("‚", "‚‚").replace("‛", "‛‛"))
+        assert f"$s.Arguments='{escaped}';" in code
+        assert m.platform.is_python_command(command, script, *args)
+        assert not m.platform.is_python_command(command, script.with_name("other"), *args)
+        old_code = code.replace("‘‘", "‘").replace("’’", "’").replace("‚‚", "‚").replace("‛‛", "‛")
+        old_payload = base64.b64encode(old_code.encode("utf-16-le")).decode("ascii")
+        return f"powershell.exe -NoProfile -EncodedCommand {old_payload}"
+
+    changes, refused = m.plan_statusline(home)
+    assert not refused
+    for _, apply in changes:
+        apply()
+    claude = home / ".claude/settings.json"
+    data = json.loads(claude.read_text(encoding="utf-8"))
+    status = data["statusLine"]["command"]
+    runner = home / ".local/share/tui-statusline/statusline.py"
+    data["statusLine"]["command"] = check_command(status, runner, "--vendor", "claude")
+    claude.write_text(json.dumps(data), encoding="utf-8")
+    changes, refused = m.plan_statusline(home)
+    assert not refused
+    for _, apply in changes:
+        apply()
+    data = json.loads(claude.read_text(encoding="utf-8"))
+    assert data["statusLine"]["command"] == status
+
+    monkeypatch.setattr(m, "ROOT", home / "O'Reilly’s 工具")
+    refresh = m.refresh_command()
+    review = m.plan_review_command()
+    legacy_refresh = check_command(refresh, m.ROOT / "bin/refresh")
+    legacy_review = check_command(review, m.ROOT / "bin/plan-review-hook")
+    data["hooks"] = {
+        "SessionStart": [{"hooks": [{"type": "command", "command": legacy_refresh}]}],
+        "PreToolUse": [{"matcher": "ExitPlanMode", "hooks": [{"type": "command", "command": legacy_review}]}],
+    }
+    claude.write_text(json.dumps(data), encoding="utf-8")
+    changes, refused = m.plan_claude_hook(home)
+    assert not refused
+    for _, apply in changes:
+        apply()
+    updated = json.loads(claude.read_text(encoding="utf-8"))
+    for event, wanted in (("SessionStart", refresh), ("PreToolUse", review)):
+        assert [h["command"] for g in updated["hooks"][event] for h in g["hooks"]] == [wanted]
+
+    config = home / ".codex/config.toml"
+    changes, refused = m.plan_codex_hook(home)
+    assert len(changes) == 1 and not refused
+    for _, apply in changes:
+        apply()
+    installed = config.read_text(encoding="utf-8")
+    assert f"command = {json.dumps(refresh)}" in installed
+    config.write_text(installed.replace(json.dumps(refresh), json.dumps(legacy_refresh)), encoding="utf-8")
+    changes, refused = m.plan_codex_hook(home)
+    assert len(changes) == 1 and not refused
+    for _, apply in changes:
+        apply()
+    assert config.read_text(encoding="utf-8") == installed
+    if sys.version_info >= (3, 11):
+        unmanaged = m.without_toml_block(installed)
+        unmanaged += f"\n[[hooks.SessionStart.hooks]]\ncommand = {json.dumps(legacy_refresh)}\n"
+        config.write_text(unmanaged, encoding="utf-8")
+        changes, refused = m.plan_codex_hook(home)
+        assert refused
+        assert not any("install the Codex" in description for description, _ in changes)
+
+
 def test_local_claude_plugin_uses_install_clone_and_keeps_existing_plugins(inst, monkeypatch):
     m, home = inst
     monkeypatch.delenv("CLAUDE_CODE_PLUGIN_DIRS", raising=False)
@@ -104,7 +215,7 @@ def test_local_claude_plugin_uses_install_clone_and_keeps_existing_plugins(inst,
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
     for directory in (other, home / ".claude"):
         directory.mkdir(parents=True)
-        (directory / "settings.json").write_text(json.dumps({"env": {"CLAUDE_CODE_PLUGIN_DIRS": " /other :: "}}))
+        (directory / "settings.json").write_text(json.dumps({"env": {"CLAUDE_CODE_PLUGIN_DIRS": f" /other {os.pathsep}{os.pathsep} "}}), encoding="utf-8")
     assert m.main(["--apply", "--local-claude-plugin"]) == 0
     for directory in (other, home / ".claude"):
         settings = json.loads((directory / "settings.json").read_text())
@@ -146,6 +257,7 @@ def test_refresh_repairs_only_opted_in_claude_profiles_and_account_mode_persists
     assert path.read_bytes() == before
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_local_claude_plugin_marker_stays_in_profile_with_linked_settings(inst, monkeypatch):
     m, home = inst
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
@@ -254,7 +366,7 @@ def test_codex_hook_block_is_valid_toml_and_keeps_existing_config(inst):
     once = cfg.read_text()
     data = tomllib.loads(once)
     cmds = [h["command"] for g in data["hooks"]["SessionStart"] for h in g["hooks"]]
-    assert data["model"] == "x" and cmds == ["mine", str(ROOT / "bin/refresh")]
+    assert data["model"] == "x" and cmds == ["mine", m.refresh_command()]
     m.main(["--apply"])
     assert cfg.read_text() == once
 
@@ -336,11 +448,12 @@ def clone(tmp_path, monkeypatch):
     home.mkdir()
     dest = home / ".claude-skills"
     git(tmp_path, "clone", "-q", str(bare), str(dest))
-    monkeypatch.setenv("HOME", str(home))
+    set_profile(monkeypatch, home)
     monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    monkeypatch.setenv("PATH", f"{home / '.local/bin'}:/usr/bin:/bin")
+    tools = os.environ["PATH"] if sys.platform == "win32" else "/usr/bin:/bin"
+    monkeypatch.setenv("PATH", os.pathsep.join((str(home / ".local/bin"), tools)))
     for name in ("CLAUDE_PROJECT_DIR", "CLAUDE_SKILLS_REFRESH_TRIGGER"):
         monkeypatch.delenv(name, raising=False)
     return src, bare, dest, home
@@ -362,8 +475,8 @@ def test_refresh_fast_forwards_main_and_installs(clone):
     r = refresh(dest)
     assert r.returncode == 0 and "updated to" in r.stdout
     assert (dest / "plugins/my-skills/skills/cross-review/EXTRA.md").read_text() == "new\n"
-    assert (home / ".agents/skills/cross-review").is_symlink()
-    assert "bin/refresh" in (home / ".claude/settings.json").read_text()
+    assert is_skill_link(home / ".agents/skills/cross-review")
+    assert ("bin/refresh" in (home / ".claude/settings.json").read_text(encoding="utf-8") or "powershell.exe -NoProfile -EncodedCommand" in (home / ".claude/settings.json").read_text(encoding="utf-8"))
     r = refresh(dest)
     assert r.returncode == 0 and r.stdout == ""  # nothing to say the second time
 
@@ -372,10 +485,11 @@ def test_refresh_reports_installer_crash_on_new_and_unchanged_heads(clone):
     src, bare, dest, home = clone
     push_change(src, bare, "new\n")
     (home / ".claude/settings.json").mkdir(parents=True)
+    error_name = "PermissionError" if sys.platform == "win32" else "IsADirectoryError"
     for attempt in range(2):
         result = refresh(dest)
         assert result.returncode == 0
-        assert "install incomplete" in result.stdout and "IsADirectoryError" in result.stdout
+        assert "install incomplete" in result.stdout and error_name in result.stdout
         assert ("updated to" in result.stdout) == (attempt == 0)
     assert not (home / ".local/bin/xreview").exists()
 
@@ -403,9 +517,10 @@ def test_refresh_never_fails_when_offline(clone):
     git(dest, "remote", "set-url", "origin", "https://github.invalid/x/y.git")
     r = refresh(dest)
     assert r.returncode == 0 and "skipped the update" in r.stdout
-    assert (home / ".agents/skills/cross-review").is_symlink()  # still (re)installs what it has
+    assert is_skill_link(home / ".agents/skills/cross-review")  # still (re)installs what it has
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises direct POSIX flock interoperability")
 def test_refresh_does_not_race_another_refresh(clone):
     import fcntl
     src, bare, dest, home = clone
@@ -417,6 +532,7 @@ def test_refresh_does_not_race_another_refresh(clone):
     assert not (dest / "plugins/my-skills/skills/cross-review/EXTRA.md").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX signals or process groups")
 def test_refresh_stays_within_budget_and_kills_what_it_started(clone):
     src, bare, dest, home = clone
     git(dest, "config", "protocol.ext.allow", "always")
@@ -454,6 +570,7 @@ def refresh_log(home):
     return (home / ".local/state/claude-skills/refresh.log").read_text().splitlines()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises direct POSIX flock interoperability")
 def test_refresh_logs_each_outcome(clone):
     import fcntl
     src, bare, dest, home = clone
@@ -488,6 +605,7 @@ def test_refresh_logs_fetch_failure_timeout_and_interrupted_update(clone):
     assert lines[1].split("clone=")[1].split()[0].split("->")[0] != lines[1].split("->")[1].split()[0]  # the move is logged
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises a POSIX shell script")
 def test_refresh_logs_a_timeout_before_the_update(clone):
     src, bare, dest, home = clone
     git(dest, "config", "protocol.ext.allow", "always")
@@ -499,6 +617,7 @@ def test_refresh_logs_a_timeout_before_the_update(clone):
     assert result(refresh_log(home)[-1]) == "timeout"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX signals or process groups")
 def test_refresh_stops_its_children_when_terminated(clone):
     import signal, time
     src, bare, dest, home = clone
@@ -532,6 +651,7 @@ def sigterm(monkeypatch):
     signal.signal(signal.SIGTERM, old)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX SIGTERM while spawning")
 def test_sigterm_while_a_command_starts_does_not_lose_the_child(sigterm, monkeypatch):
     import time
     m, send = sigterm
@@ -549,6 +669,7 @@ def test_sigterm_while_a_command_starts_does_not_lose_the_child(sigterm, monkeyp
     assert time.monotonic() - t < 5 and started[0].wait(timeout=5) != 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises POSIX SIGTERM while spawning")
 def test_sigterm_while_a_command_fails_to_start(sigterm, monkeypatch):
     m, send = sigterm
 
@@ -592,7 +713,7 @@ def test_install_records_the_commit_it_finished(clone):
     refresh(dest)
     second = json.loads(installed_marker(home).read_text())
     assert second["commit"] == git(dest, "rev-parse", "HEAD") != first["commit"]
-    (home / ".agents/skills/cross-review").unlink()
+    remove_skill_link(home / ".agents/skills/cross-review")
     before = installed_marker(home).stat().st_mtime_ns
     refresh(dest)
     assert installed_marker(home).stat().st_mtime_ns > before  # a repair is a change
@@ -602,7 +723,7 @@ def test_a_partial_install_keeps_the_last_verified_commit(clone):
     src, bare, dest, home = clone
     refresh(dest)
     before = installed_marker(home).read_text()
-    (home / ".agents/skills/cross-review").unlink()
+    remove_skill_link(home / ".agents/skills/cross-review")
     (home / ".agents/skills/cross-review").mkdir()  # the user's own folder: the installer skips the link
     push_change(src, bare, "new\n")
     assert "install incomplete" in refresh(dest).stdout
@@ -638,7 +759,7 @@ def test_a_dry_run_and_an_unwritable_marker_change_nothing(clone):
     installed_marker(home).parent.write_text("a file where the folder should be")
     cmd = [sys.executable, str(dest / "bin/install"), "--apply"]
     quiet = subprocess.run([*cmd, "--quiet"], capture_output=True, text=True, timeout=60)
-    assert quiet.returncode == 0 and (home / ".agents/skills/cross-review").is_symlink()
+    assert quiet.returncode == 0 and is_skill_link(home / ".agents/skills/cross-review")
     assert quiet.stderr == ""
     normal = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     assert normal.returncode == 0 and "couldn't write" in normal.stderr
@@ -662,9 +783,9 @@ def test_refresh_reruns_the_installer_when_the_clone_is_already_current(clone):
     src, bare, dest, home = clone
     refresh(dest)
     link = home / ".agents/skills/cross-review"
-    link.unlink()  # as if an earlier install ran out of time
+    remove_skill_link(link)
     r = refresh(dest)
-    assert r.stdout == "" and link.is_symlink()
+    assert r.stdout == "" and is_skill_link(link)
     assert result(refresh_log(home)[-1]) == "repaired"
 
 
@@ -715,7 +836,7 @@ def test_status_reports_behind_and_installed_state_without_changing_anything(clo
     assert r.returncode == 0, r.stdout
     assert "clone is current" in r.stdout and "installed files: match" in r.stdout and "result=" in r.stdout
     push_change(src, bare, "new\n")
-    (home / ".agents/skills/cross-review").unlink()
+    remove_skill_link(home / ".agents/skills/cross-review")
     snapshot = lambda: (git(dest, "rev-parse", "HEAD", "refs/remotes/origin/main"),
                         (dest / ".git/index").read_bytes(), (dest / ".git/index").stat().st_mtime_ns)
     (dest / "README.md").touch()  # makes plain `git status` rewrite the index
@@ -750,12 +871,13 @@ def test_status_counts_what_the_installer_skipped(clone):
     src, bare, dest, home = clone
     refresh(dest)
     link = home / ".agents/skills/cross-review"
-    link.unlink()
+    remove_skill_link(link)
     link.mkdir()  # the user's own folder where a skill link belongs: the installer leaves it alone
     r = refresh_status(dest)
     assert r.returncode == 1 and "except 1 item(s) the installer skipped" in r.stdout and "skipped:" in r.stdout
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="exercises a POSIX shell script")
 def test_status_prints_local_facts_when_the_network_hangs(clone):
     src, bare, dest, home = clone
     refresh(dest)
@@ -777,6 +899,8 @@ def test_https_url_conversion():
 
 @pytest.fixture
 def timer(inst, monkeypatch, tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("launchd timer fixture requires POSIX")
     """bin/install with a fake launchctl that tracks whether the job is loaded."""
     m, home = inst
     calls, state = [], {"loaded": False, "bootstraps_to_fail": 0, "bootout_fails": False}
@@ -956,6 +1080,11 @@ def test_timer_needs_gh_and_leaves_other_plists_alone(timer, capsys, monkeypatch
 
 
 def test_timer_is_macos_only_and_flags_cannot_be_combined(inst, monkeypatch, capsys):
+    if sys.platform == "win32":
+        m, _ = inst
+        assert m.main(["--timer"]) != 0
+        assert "not supported on Windows" in capsys.readouterr().out
+        return
     m, home = inst
     monkeypatch.setattr(m.sys, "platform", "linux")
     assert m.main(["--timer", "--apply", "--quiet"]) == 3 and "macOS only" in capsys.readouterr().out
@@ -964,6 +1093,7 @@ def test_timer_is_macos_only_and_flags_cannot_be_combined(inst, monkeypatch, cap
         assert m.main(["--no-timer", flag]) == 1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_symlinked_dotfile_keeps_its_link(inst):
     m, home = inst
     real = home / "dotfiles/CLAUDE.md"
@@ -1024,9 +1154,10 @@ def test_replaced_text_is_backed_up_with_its_permissions(inst):
     t.parent.mkdir(parents=True)
     t.write_text("mine\n")
     t.chmod(0o600)
+    original_mode = t.stat().st_mode & 0o777
     m.main(["--apply"])
     backup = home / ".claude/CLAUDE.md.claude-skills-backup"
-    assert backup.read_text() == "mine\n" and backup.stat().st_mode & 0o777 == 0o600
+    assert backup.read_text(encoding="utf-8") == "mine\n" and backup.stat().st_mode & 0o777 == original_mode
     assert not [p for p in t.parent.iterdir() if ".backup-" in p.name or p.name.endswith(".tmp")]
 
 
@@ -1037,6 +1168,7 @@ def test_bad_refresh_budget_falls_back_safely(clone, value):
     assert r.returncode == 0 and "Traceback" not in r.stdout + r.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_unknown_xreview_link_is_not_replaced(inst, capsys):
     m, home = inst
     link = home / ".local/bin/xreview"
@@ -1101,6 +1233,7 @@ def test_inventory_paginates_branches_and_prs_independently(monkeypatch):
     assert [p["number"] for p in out["open_prs"]] == [1, 2]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="bin/setup is a POSIX Bash entry point")
 def test_setup_script_end_to_end(tmp_path):
     """bin/setup on a fresh machine: clones, moves an old install aside, installs, verifies."""
     src = tmp_path / "src"
@@ -1114,13 +1247,13 @@ def test_setup_script_end_to_end(tmp_path):
     home.mkdir()
     old = home / "claude-skills"
     git(tmp_path, "clone", "-q", str(bare), str(old))  # an older install, clean
-    env = {**os.environ, "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "SHELL": "/bin/bash",
+    env = {**os.environ, **profile_env(home), "CODEX_HOME": str(home / ".codex"), "SHELL": "/bin/bash",
            "PATH": "/usr/bin:/bin", "CLAUDE_SKILLS_REPO": str(bare), "CLAUDE_SKILLS_REPO_HTTPS": str(bare)}
     r = subprocess.run(["bash", str(src / "bin/setup")], capture_output=True, text=True, env=env, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
     dest = home / ".claude-skills"
     assert os.readlink(home / ".local/bin/xreview") == str(dest / "bin/xreview")
-    assert (home / ".agents/skills/cross-review").is_symlink()
+    assert is_skill_link(home / ".agents/skills/cross-review")
     assert str(dest / "bin/refresh") in (home / ".claude/settings.json").read_text()
     assert not old.exists() and list(home.glob("claude-skills.retired-*"))
     r2 = subprocess.run(["bash", str(dest / "bin/setup")], capture_output=True, text=True, env=env, timeout=120)
@@ -1129,6 +1262,8 @@ def test_setup_script_end_to_end(tmp_path):
 
 @pytest.fixture
 def setup_env(tmp_path):
+    if sys.platform == "win32":
+        pytest.skip("bin/setup is a POSIX Bash entry point")
     src = tmp_path / "src"
     shutil.copytree(ROOT, src, ignore=shutil.ignore_patterns(".git", ".xreview-logs", "dist", "__pycache__", ".pytest_cache"))
     git(src, "init", "-q", "-b", "main"); git(src, "config", "user.email", "t@t"); git(src, "config", "user.name", "t")
@@ -1138,13 +1273,14 @@ def setup_env(tmp_path):
     git(tmp_path, "clone", "-q", "--bare", str(src), str(bare))
     home = tmp_path / "home"
     home.mkdir()
-    env = {**os.environ, "HOME": str(home), "CODEX_HOME": str(home / ".codex"), "SHELL": "/bin/bash",
+    env = {**os.environ, **profile_env(home), "CODEX_HOME": str(home / ".codex"), "SHELL": "/bin/bash",
            "PATH": "/usr/bin:/bin", "CLAUDE_SKILLS_REPO": str(bare), "CLAUDE_SKILLS_REPO_HTTPS": str(bare)}
     run = lambda script=src / "bin/setup", **extra: subprocess.run(["bash", str(script)], capture_output=True,
                                                                    text=True, env={**env, **extra}, timeout=120)
     return src, bare, home, run
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_setup_leaves_an_alias_of_the_install_clone_alone(setup_env):
     src, bare, home, run = setup_env
     git(home, "clone", "-q", str(bare), str(home / ".claude-skills"))
@@ -1221,6 +1357,7 @@ def test_setup_installs_into_custom_claude_config_and_default(setup_env):
         assert "cross-review:start" in (path / "CLAUDE.md").read_text()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_setup_works_when_the_install_clone_is_itself_a_link(setup_env):
     src, bare, home, run = setup_env
     real = home / "claude-skills"
@@ -1258,7 +1395,7 @@ def test_codex_hook_trust_is_left_alone(inst):
     m, home = inst
     cfg = home / ".codex/config.toml"
     cfg.parent.mkdir(parents=True)
-    cfg.write_text(m.CODEX_LIMIT_LINE + "\n\n" + trusted_codex_config(m, str(ROOT / "bin/refresh")))
+    cfg.write_text(m.CODEX_LIMIT_LINE + "\n\n" + trusted_codex_config(m, m.refresh_command()), encoding="utf-8")
     before = cfg.read_text()
     assert m.plan_codex_hook(home) == ([], [])
     opt_out = home / ".local/share/tui-statusline/.claude-skills-disabled"  # the status line would add its own keys
@@ -1287,11 +1424,11 @@ def test_codex_hook_update_keeps_what_codex_wrote_inside_the_markers(inst, monke
     assert 'trusted_hash = "sha256:abc"' in text and "screen_reader_detection_done = true" in text
     assert "/old/claude-skills" not in text and text.count(m.TOML_START) == text.count(m.TOML_END) == 1
     assert text.endswith(f'{m.TOML_START}\n[[hooks.SessionStart]]\nmatcher = ""\n[[hooks.SessionStart.hooks]]\n'
-                         f'type = "command"\ncommand = {json.dumps(str(ROOT / "bin/refresh"))}\ntimeout = 15\n{m.TOML_END}\n')
+                         f'type = "command"\ncommand = {json.dumps(m.refresh_command())}\ntimeout = 15\n{m.TOML_END}\n')
     tomllib = pytest.importorskip("tomllib")
     data = tomllib.loads(text)
     assert data["model"] == "x" and data["tui"] == {"screen_reader_detection_done": True}
-    assert [h["command"] for g in data["hooks"]["SessionStart"] for h in g["hooks"]] == [str(ROOT / "bin/refresh")]
+    assert [h["command"] for g in data["hooks"]["SessionStart"] for h in g["hooks"]] == [m.refresh_command()]
     assert data["hooks"]["state"]["/x/.codex/config.toml:session_start:0:0"]["enabled"] is True
 
 
@@ -1330,7 +1467,7 @@ def test_a_comment_inside_the_block_never_leaves_two_hooks(inst):
     m.main(["--apply"])
     text = cfg.read_text()
     assert "# my note about this hook" in text and 'trusted_hash = "sha256:abc"' in text
-    assert text.count("bin/refresh") == 1 and "/old/claude-skills" not in text
+    assert text.count(m.refresh_command()) == 1 and "/old/claude-skills" not in text
 
 
 def test_hand_edited_leftover_hook_is_refused_not_duplicated(inst):
@@ -1500,6 +1637,7 @@ def test_workflow_rule_upgrade_inserts_before_writing_rules_and_is_removed_clean
     assert len((ROOT / "global/workflow-rule.md").read_bytes()) < 3500
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_antigravity_plugin_sync_split_opt_out_and_jail_noop(inst, monkeypatch):
     m, home = inst
     other_plugin = home / ".gemini/config/plugins/modern-web-guidance-plugin"
@@ -1650,6 +1788,7 @@ def test_opencode_rules_sync_opt_out_jail_and_uninstall(inst, monkeypatch, capsy
     assert (oc_dir / "AGENTS.md.claude-skills-backup").is_file()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_opencode_rules_config_dir_precedence_and_safety(inst, monkeypatch, capsys):
     m, home = inst
     # Relative XDG_CONFIG_HOME is ignored per XDG spec; relative OPENCODE_CONFIG_DIR is refused.
@@ -1788,7 +1927,7 @@ def test_codex_limit_is_added_without_a_toml_parser_next_to_a_custom_hook(inst, 
     cfg = home / ".codex/config.toml"
     cfg.parent.mkdir(parents=True)
     custom = '\n[[hooks.PreToolUse]]\nmatcher = ""\n'
-    cfg.write_text(trusted_codex_config(m, str(ROOT / "bin/refresh")) + custom)
+    cfg.write_text(trusted_codex_config(m, m.refresh_command()) + custom, encoding="utf-8")
     import builtins
     real = builtins.__import__
     monkeypatch.setattr(builtins, "__import__", lambda n, *a, **k: (_ for _ in ()).throw(ModuleNotFoundError(n)) if n == "tomllib" else real(n, *a, **k))
@@ -1819,6 +1958,9 @@ def test_codex_limit_without_a_toml_parser_is_added_only_when_surely_unset(inst,
 # ---- status line ----------------------------------------------------------------
 
 def statusline_command(home):
+    if sys.platform == "win32":
+        module = load("win_status_install", ROOT / "bin/install")
+        return module.platform.python_command(home / ".local/share/tui-statusline/statusline.py", "--vendor", "claude")
     return f"sh {home / '.local/share/tui-statusline/terminal-statusline.sh'} --vendor claude"
 
 
@@ -1916,6 +2058,7 @@ def test_a_toml_status_line_you_chose_is_kept(inst, capsys, tool, path, text):
     assert ('type = "disabled"' if tool == "grok" else 'status_line = ["model"]') in cfg.read_text()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_no_tool_points_at_a_status_line_that_failed_to_install(inst, capsys):
     m, home = inst
     target = home / ".local/share/tui-statusline"
@@ -1940,6 +2083,7 @@ def _no_toml(sl):
     return sl
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_no_tool_is_set_when_part_of_the_copy_failed(inst, capsys):
     m, home = inst
     target = home / ".local/share/tui-statusline"
@@ -2014,7 +2158,7 @@ def test_setup_ignores_git_dir_when_checking_dirty_old_checkout(setup_env):
 def test_install_validates_codex_home(inst, monkeypatch, tmp_path, capsys, value):
     installer, home = inst
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(home))
+    set_profile(monkeypatch, home)
     monkeypatch.setenv("CODEX_HOME", value)
     code = installer.main(["--apply", "--quiet"])
     if value == "relative":
@@ -2037,6 +2181,7 @@ def test_install_rejects_unknown_flags(inst, flag):
     assert error.value.code == 2 and not list(home.iterdir())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_install_skips_nonregular_rule_and_shell_targets(inst, monkeypatch, capsys):
     installer, home = inst
     target = home / ".claude/CLAUDE.md"
@@ -2064,6 +2209,7 @@ def test_quiet_install_suppresses_statusline_notes(inst, capsys):
     assert json.loads(path.read_text())["statusLine"]["command"] == "custom-statusline"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires symlink creation without Windows privileges")
 def test_failed_xreview_link_replace_leaves_the_existing_link(inst, monkeypatch):
     installer, home = inst
     link = home / ".local/bin/xreview"
@@ -2135,7 +2281,42 @@ def test_install_still_installs_core_when_optional_statusline_cannot_load(inst, 
     assert installer.main(["--apply"]) == 3
     assert "status line installer couldn't load" in capsys.readouterr().out
     assert (home / ".codex/AGENTS.md").is_file()
-    assert (home / ".local/bin/xreview").is_symlink()
+    if sys.platform == "win32":
+        assert (home / ".local/bin/xreview.exe").is_file()
+    else:
+        assert (home / ".local/bin/xreview").is_symlink()
+
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows launcher migration")
+def test_windows_launcher_replaces_only_the_managed_batch_file(inst):
+    installer, home = inst
+    directory = home / ".local/bin"
+    directory.mkdir(parents=True)
+    legacy = directory / "xreview.cmd"
+    launcher = directory / "xreview.exe"
+    legacy.write_bytes(b"my launcher\r\n")
+    assert installer.main(["--apply"]) == 3
+    assert legacy.read_bytes() == b"my launcher\r\n" and not launcher.exists()
+    legacy.write_bytes(installer.platform.LEGACY_LAUNCHER_MARKER + b"\r\n")
+    assert installer.main(["--apply"]) == 0
+    assert not legacy.exists()
+    native = launcher.read_bytes()
+    assert installer.platform.is_xreview_launcher(native)
+    assert installer.main(["--apply"]) == 0
+    assert launcher.read_bytes() == native
+
+@pytest.mark.skipif(sys.platform != "win32", reason="checks a junctioned ~/.agents on Windows")
+def test_windows_junctioned_agents_is_refused_and_install_continues(inst, capsys, tmp_path):
+    from windows_test_support import create_junction
+    installer, home = inst
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "skills").mkdir(parents=True)
+    create_junction(home / ".agents", elsewhere)
+    assert installer.main(["--apply"]) == 3
+    assert "could not check the Codex skill links" in capsys.readouterr().out
+    assert list((elsewhere / "skills").iterdir()) == []
+    assert (home / ".codex/AGENTS.md").is_file()
 
 
 def test_install_skips_invalid_utf8_codex_config(inst, capsys):

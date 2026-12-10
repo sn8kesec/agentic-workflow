@@ -20,8 +20,18 @@ must never slow down or break a session, so it:
 
   bin/refresh --status   report whether this machine is behind, changing nothing (exit 1 if it is)
 """
-import fcntl, os, shutil, signal, subprocess, sys, time
+import os, shutil, signal, subprocess, sys, time
+import importlib.util
 from pathlib import Path
+
+_platform_path = Path(__file__).resolve().with_name("skills_platform.py")
+platform = sys.modules.get("_claude_skills_platform")
+if platform is None or Path(platform.__file__) != _platform_path:
+    _platform_spec = importlib.util.spec_from_file_location("_claude_skills_platform", _platform_path)
+    platform = importlib.util.module_from_spec(_platform_spec)
+    _platform_spec.loader.exec_module(platform)
+    sys.modules[_platform_spec.name] = platform
+
 
 GIT_CONTEXT = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
@@ -112,20 +122,20 @@ def log_run(started):
         fields.append(f"took={time.monotonic() - started:.1f}s")
         fields += [m.replace("\n", " ") for m in MESSAGES]
         # Runs can overlap (a busy run logs too), and a trim replaces the file: hold a lock over both.
-        with open(path.with_name("refresh.log.lock"), "w") as lock:
+        with open(path.with_name("refresh.log.lock"), "a+b" if platform.WINDOWS else "w") as lock:
             for attempt in range(20):
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    platform.lock(lock, blocking=False)
                     break
                 except OSError:
                     time.sleep(0.05)
             else:
                 return  # a stuck holder: skip this line
-            with open(path, "a") as f:
+            with open(path, "a", encoding="utf-8") as f:
                 f.write("  ".join(fields) + "\n")
             if path.stat().st_size > LOG_TRIM_BYTES:
                 tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-                tmp.write_text(trim(path.read_text(errors="replace")))
+                tmp.write_text(trim(path.read_text(errors="replace", encoding="utf-8")), encoding="utf-8")
                 os.replace(tmp, path)
     except Exception:
         pass
@@ -136,6 +146,17 @@ def run(cmd, **kw):
     left = DEADLINE - time.monotonic()
     if left <= 0:
         raise OutOfTime()
+    if platform.WINDOWS:
+        process = platform.JobProcess(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True, errors="replace", env=ENV, **kw)
+        try:
+            out, err = process.communicate(timeout=left)
+            return subprocess.CompletedProcess(cmd, process.returncode, out, err)
+        except subprocess.TimeoutExpired as error:
+            process.kill()
+            raise OutOfTime() from error
+        finally:
+            process.close()
     STARTING["now"] = True
     try:
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ENV,
@@ -217,17 +238,26 @@ def fetch():
                                   ["fetch", "-q", "origin", refspec]), "fetch failed")[1]
 
 
+def install_command(*args):
+    python = [sys.executable, "-X", "utf8"] if platform.WINDOWS else [sys.executable]
+    return [*python, "-I", str(ROOT / "bin/install"), *args]
+
+
 def refresh(update_only=False):
     if ROOT.resolve() != (Path.home() / ".claude-skills").resolve():
         OUTCOME["result"] = "skipped"
         say(f"skipped: {ROOT} isn't the install clone ~/.claude-skills")
         return
-    lock = open(ROOT / ".git" / "claude-skills-refresh.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        OUTCOME["result"] = "busy"  # another session is refreshing right now
-        return
+    with open(ROOT / ".git" / "claude-skills-refresh.lock", "a+b" if platform.WINDOWS else "w") as lock:
+        try:
+            platform.lock(lock, blocking=False)
+        except OSError:
+            OUTCOME["result"] = "busy"  # another session is refreshing right now
+            return
+        refresh_locked(update_only)
+
+
+def refresh_locked(update_only):
     OUTCOME["result"] = "skipped"
     branch, status = git("branch", "--show-current"), git("status", "--porcelain")
     if branch.returncode or branch.stdout.strip() != "main":
@@ -257,7 +287,7 @@ def refresh(update_only=False):
             say(f"updated to {after[:7]}")
         return
     try:
-        result = run([sys.executable, "-I", str(ROOT / "bin/install"), "--apply"])
+        result = run(install_command("--apply"))
     except OutOfTime:
         reasons = [f"installer ran out of the {BUDGET:g}s refresh budget"]
     else:
@@ -317,7 +347,7 @@ def status():
     head = git("rev-parse", "HEAD").stdout.strip()
     print(f"install clone: {head[:7]}", flush=True)
     # The installer's dry run compares every installed file with what it would write, so a half-finished install shows here.
-    result = run([sys.executable, "-I", str(ROOT / "bin/install")])
+    result = run(install_command())
     lines = result.stdout.splitlines()
     would = [l for l in lines if l.startswith("would ")]
     blocked = [l for l in lines if l.startswith("refusing:")]
@@ -338,7 +368,7 @@ def status():
     for line in skips[:8]:
         print(f"  {line}")
     try:
-        last = log_path().read_text(errors="replace").splitlines()[-1]
+        last = log_path().read_text(errors="replace", encoding="utf-8").splitlines()[-1]
     except (OSError, IndexError):
         last = "none recorded yet"
     print(f"last refresh: {last}", flush=True)
@@ -361,6 +391,7 @@ def status():
 
 
 if __name__ == "__main__":
+    platform.configure_stdio()
     started = time.monotonic()
     set_budget()
     if sys.argv[1:] not in ([], ["--status"], ["--update-only"]):

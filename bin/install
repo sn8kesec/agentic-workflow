@@ -41,10 +41,19 @@ current main; bin/refresh keeps it that way. It:
 Idempotent: managed text sits between markers and is updated in place, and
 nothing it doesn't own is replaced.
 """
-import argparse, fcntl, json, os, plistlib, re, shlex, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, plistlib, re, shlex, shutil, subprocess, sys, tempfile, time
 import importlib.machinery, importlib.util
 from functools import lru_cache
 from pathlib import Path
+
+_platform_path = Path(__file__).resolve().with_name("skills_platform.py")
+platform = sys.modules.get("_claude_skills_platform")
+if platform is None or Path(platform.__file__) != _platform_path:
+    _platform_spec = importlib.util.spec_from_file_location("_claude_skills_platform", _platform_path)
+    platform = importlib.util.module_from_spec(_platform_spec)
+    _platform_spec.loader.exec_module(platform)
+    sys.modules[_platform_spec.name] = platform
+
 
 GIT_CONTEXT = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
@@ -53,6 +62,8 @@ GIT_CONTEXT = (
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home()
+if platform.WINDOWS:
+    HOME = HOME.resolve()
 REQUIRE_INSTALL_CLONE = True  # tests turn this off
 START, END = "<!-- cross-review:start (managed by claude-skills/bin/install) -->", "<!-- cross-review:end -->"
 A_START, A_END = "<!-- agents-md:start (managed by claude-skills/bin/install) -->", "<!-- agents-md:end -->"
@@ -156,18 +167,22 @@ def atomic_write(path, old, new):
     if path.is_symlink():  # e.g. a dotfile managed by a dotfiles repo: update the real file, keep the link
         path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    if platform.WINDOWS and path.exists():
+        fd, tmp = platform.stage_settings_file(path)
+    else:
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     staged = None
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(new)
         if path.exists():
-            shutil.copymode(path, tmp)
+            if not platform.WINDOWS:
+                shutil.copymode(path, tmp)
             staged = str(path.parent / f".{path.name}.backup-{os.getpid()}")
             if os.path.lexists(staged):
                 os.unlink(staged)
             os.link(path, staged)  # same inode: backup has the original's permissions from the start
-        current = path.read_text() if path.exists() else ""
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
         if current != old:
             raise RuntimeError(f"{path} changed while installing; rerun install")
         if staged:
@@ -183,7 +198,7 @@ def atomic_write(path, old, new):
 
 def codex_config_text(home):
     path = codex_config_dir(home) / "config.toml"
-    return path.read_text() if path.exists() else ""
+    return path.read_text(encoding="utf-8") if path.exists() else ""
 
 
 def codex_limit_is_unset(text):
@@ -208,7 +223,7 @@ def codex_doc_limit(home):
     if not is_regular_or_missing(path):
         return None
     try:
-        text = path.read_text() if path.exists() else ""
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
     except (OSError, UnicodeError):
         return None
     try:
@@ -236,7 +251,7 @@ def atomic_remove(path, old):
     """Move path onto its backup if it still holds old."""
     if not path.exists():
         return
-    if path.read_text() != old:
+    if path.read_text(encoding="utf-8") != old:
         raise RuntimeError(f"{path} changed while installing; rerun install")
     backup = path.with_name(path.name + ".claude-skills-backup")
     if not backup.is_symlink() and backup.exists():
@@ -251,7 +266,9 @@ def atomic_remove(path, old):
 def git(*args):
     env = {key: value for key, value in os.environ.items()
            if key not in GIT_CONTEXT and not key.startswith("GIT_CONFIG_")}
-    r = subprocess.run(["git", "-C", str(ROOT), *args], env=env, capture_output=True, text=True)
+    command = platform.command_words(["git", "-C", str(ROOT), *args], env)
+    r = subprocess.run(command, env=env, capture_output=True, text=True,
+                       **({"encoding": "utf-8", "errors": "replace"} if platform.WINDOWS else {}))
     return r.stdout.strip() if r.returncode == 0 else None
 
 
@@ -281,12 +298,30 @@ def skills_prefix():
     return f"{ROOT}/plugins/my-skills/skills/"
 
 
+def directory_link_target(link):
+    if platform.WINDOWS:
+        return platform.link_target(link)
+    return Path(os.readlink(link)) if link.is_symlink() else None
+
+
 def is_ours(link):
     """A link this clone made: named after a skill and pointing at exactly that skill in this clone."""
+    if platform.WINDOWS:
+        return directory_link_target(link) == ROOT / "plugins/my-skills/skills" / link.name
     return link.is_symlink() and os.readlink(link) == skills_prefix() + link.name
 
 
+def remove_skill_link(link):
+    if platform.WINDOWS:
+        platform.remove_link(link, ROOT / "plugins/my-skills/skills" / link.name)
+    else:
+        link.unlink()
+
+
 def update_symlink(link, target, previous=None):
+    if platform.WINDOWS:
+        platform.replace_directory_link(link, target, previous)
+        return
     link.parent.mkdir(parents=True, exist_ok=True)
     if previous is None:
         link.symlink_to(target)
@@ -301,14 +336,23 @@ def update_symlink(link, target, previous=None):
 
 def plan_codex_links(home):
     """Changes that make ~/.agents/skills/<name> link to each of this clone's skills."""
+    try:
+        return _plan_codex_links(home)
+    except OSError as error:
+        return [], [f"could not check the Codex skill links under {home / '.agents'}: {error}"]
+
+
+def _plan_codex_links(home):
     dest_dir = home / ".agents/skills"
+    if platform.WINDOWS and platform.is_reparse(dest_dir):
+        return [], [f"{dest_dir} is a reparse point; left alone"]
     skills = {p.name: p for p in sorted((ROOT / "plugins/my-skills/skills").iterdir()) if (p / "SKILL.md").is_file()}
     changes, refused = [], []
     for name, src in skills.items():
         link = dest_dir / name
-        if link.is_symlink() and Path(os.readlink(link)) == src:
+        if directory_link_target(link) == src:
             continue
-        if (link.exists() or link.is_symlink()) and not is_ours(link):
+        if (link.exists() or platform.is_reparse(link)) and not is_ours(link):
             refused.append(f"{link} exists and isn't a claude-skills link; left alone")
             continue
         changes.append((f"link Codex skill {link} -> {src}",
@@ -316,7 +360,7 @@ def plan_codex_links(home):
     if dest_dir.is_dir():
         for link in sorted(dest_dir.iterdir()):
             if is_ours(link) and link.name not in skills:
-                changes.append((f"remove Codex skill link {link} (the skill is no longer in the repo)", link.unlink))
+                changes.append((f"remove Codex skill link {link} (the skill is no longer in the repo)", lambda link=link: remove_skill_link(link)))
     return changes, refused
 
 
@@ -393,18 +437,18 @@ def split_agy_rule(stem, body, max_bytes=AGY_RULE_MAX_BYTES):
 
 def agy_plugin_ownership(plugin_dir):
     """Return (ok, reason). ok is True when plugin_dir is absent, empty or carries our managedBy marker."""
-    if plugin_dir.is_symlink():
+    if platform.is_reparse(plugin_dir):
         return False, f"{plugin_dir} is a symlink; left alone"
     if not plugin_dir.exists():
         return True, None
     if not plugin_dir.is_dir():
         return False, f"{plugin_dir} exists and isn't a directory; left alone"
     manifest = plugin_dir / "plugin.json"
-    if manifest.is_symlink():
+    if platform.is_reparse(manifest):
         return False, f"{manifest} is a symlink; left alone"
     if manifest.is_file():
         try:
-            data = json.loads(manifest.read_text())
+            data = json.loads(manifest.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False, f"{manifest} isn't valid JSON; left alone"
         if isinstance(data, dict) and data.get("managedBy") == AGY_MANAGED_BY:
@@ -419,7 +463,7 @@ def write_plain_file(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
         os.replace(tmp, path)
     except BaseException:
@@ -428,15 +472,22 @@ def write_plain_file(path, content):
         raise
 
 
-def plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", workflow_rule="", writing="", uninstall=False, enable=False):
+def plan_antigravity_plugin(home, *args, **kwargs):
     """Sync or remove ~/.gemini/config/plugins/claude-skills without touching other Antigravity plugins."""
+    try:
+        return _plan_antigravity_plugin(home, *args, **kwargs)
+    except OSError as error:
+        return [], [f"could not check the Antigravity plugin under {home / '.gemini/config'}: {error}"]
+
+
+def _plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", workflow_rule="", writing="", uninstall=False, enable=False):
     config_root = home / ".gemini/config"
     opt_out = config_root / ".claude-skills-disabled"
     plugin_dir = config_root / "plugins/claude-skills"
     changes, refused = [], []
 
     if uninstall:
-        if plugin_dir.exists() or plugin_dir.is_symlink():
+        if plugin_dir.exists() or platform.is_reparse(plugin_dir):
             ok, reason = agy_plugin_ownership(plugin_dir)
             if not ok:
                 refused.append(reason)
@@ -471,7 +522,7 @@ def plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", wor
         "description": "Personal cross-review, repository AGENTS.md, command-approval, workflow, writing rules and skills synced from sn8kesec/agentic-workflow.",
         "managedBy": AGY_MANAGED_BY,
     }, indent=2) + "\n"
-    if not manifest_path.is_file() or manifest_path.read_text() != manifest_text:
+    if not manifest_path.is_file() or manifest_path.read_text(encoding="utf-8") != manifest_text:
         changes.append((f"write Antigravity plugin manifest {manifest_path}",
                         lambda p=manifest_path, t=manifest_text: write_plain_file(p, t)))
 
@@ -479,15 +530,15 @@ def plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", wor
     for stem, body in (("cross-review", rule), ("agents-md", agents_rule), ("approval-context", approval_rule), ("workflow", workflow_rule), ("writing-rules", writing)):
         desired_rules.update(split_agy_rule(stem, body))
     rules_dir = plugin_dir / "rules"
-    if rules_dir.is_symlink():
+    if platform.is_reparse(rules_dir):
         refused.append(f"{rules_dir} is a symlink; left alone")
     else:
         for fname, text in sorted(desired_rules.items()):
             dest = rules_dir / fname
-            if dest.is_symlink():
+            if platform.is_reparse(dest):
                 refused.append(f"{dest} is a symlink; left alone")
                 continue
-            if not dest.is_file() or dest.read_text() != text:
+            if not dest.is_file() or dest.read_text(encoding="utf-8") != text:
                 changes.append((f"write Antigravity rule {dest}",
                                 lambda p=dest, t=text: write_plain_file(p, t)))
         if rules_dir.is_dir():
@@ -497,15 +548,15 @@ def plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", wor
                                     lambda p=existing: p.unlink(missing_ok=True)))
 
     skills_dir = plugin_dir / "skills"
-    if skills_dir.is_symlink():
+    if platform.is_reparse(skills_dir):
         refused.append(f"{skills_dir} is a symlink; left alone")
     else:
         skills = {p.name: p for p in sorted((ROOT / "plugins/my-skills/skills").iterdir()) if (p / "SKILL.md").is_file()}
         for name, src in skills.items():
             link = skills_dir / name
-            if link.is_symlink() and Path(os.readlink(link)) == src:
+            if directory_link_target(link) == src:
                 continue
-            if (link.exists() or link.is_symlink()) and not is_ours(link):
+            if (link.exists() or platform.is_reparse(link)) and not is_ours(link):
                 refused.append(f"{link} exists and isn't a claude-skills link; left alone")
                 continue
             changes.append((f"link Antigravity skill {link} -> {src}",
@@ -513,7 +564,7 @@ def plan_antigravity_plugin(home, rule="", agents_rule="", approval_rule="", wor
         if skills_dir.is_dir():
             for link in sorted(skills_dir.iterdir()):
                 if is_ours(link) and link.name not in skills:
-                    changes.append((f"remove stale Antigravity skill link {link}", link.unlink))
+                    changes.append((f"remove stale Antigravity skill link {link}", lambda link=link: remove_skill_link(link)))
     return changes, refused
 
 
@@ -580,21 +631,25 @@ def plan_statusline(home, uninstall=False, enable=False, say=print):
     """
     target = home / ".local/share/tui-statusline"
     opt_out = target / ".claude-skills-disabled"
-    runner = target / "terminal-statusline.sh"
+    runner = target / ("statusline.py" if platform.WINDOWS else "terminal-statusline.sh")
     claude = claude_config_dir(home) / "settings.json"
     agy = home / ".gemini/antigravity-cli/settings.json"
     grok = resolve_config_dir("GROK_HOME", home / ".grok") / "config.toml"
     codex = codex_config_dir(home) / "config.toml"
 
     def command(tool):
+        if platform.WINDOWS:
+            return platform.python_command(runner, "--vendor", tool)
         return f"sh {shlex.quote(str(runner))} --vendor {tool}"
 
     def ours(cmd, tool):
+        if platform.WINDOWS and platform.is_python_command(cmd, runner, "--vendor", tool):
+            return True
         try:
             words = shlex.split(cmd) if isinstance(cmd, str) else []
         except ValueError:
             return False
-        return len(words) == 4 and words[0] == "sh" and words[2:] == ["--vendor", tool] and words[1] == str(runner)
+        return len(words) == 4 and words[0] == "sh" and words[2:] == ["--vendor", tool] and words[1] == str(target / "terminal-statusline.sh")
 
     def json_wanted(tool):
         wanted = {"type": "command", "command": command(tool)}
@@ -603,7 +658,7 @@ def plan_statusline(home, uninstall=False, enable=False, say=print):
     def plan_json(path, tool, remove=False):
         """(old, new) for this JSON settings file, or a note string. new is None when nothing should change."""
         try:
-            old = path.read_text() if path.exists() else ""
+            old = path.read_text(encoding="utf-8") if path.exists() else ""
             data = json.loads(old) if old.strip() else {}
         except (OSError, ValueError) as e:
             return f"{path} can't be read as JSON ({e.__class__.__name__})"
@@ -709,7 +764,7 @@ def plan_statusline(home, uninstall=False, enable=False, say=print):
         return plan_json(path, tool) if path.suffix == ".json" else plan_toml(path, tool, sl)
 
     def apply(name, path, tool):
-        if copy_failed or not runner.is_file() or runner.is_symlink():  # don't point a tool at a broken copy
+        if copy_failed or not runner.is_file() or platform.is_reparse(runner):  # don't point a tool at a broken copy
             say(f"note: {name} status line not set: {runner} isn't installed")
             return
         planned = plan(path, tool)
@@ -756,7 +811,7 @@ def plan_opencode_rules(home, rule="", agents_rule="", approval_rule="", workflo
                     return [], [rerr]
                 if resolved in reserved_paths:
                     return [], [f"{target} resolves to an existing managed target; left alone"]
-                old = target.read_text()
+                old = target.read_text(encoding="utf-8")
                 new = strip_rule_blocks(old)
                 if new != old:
                     if not new.strip():
@@ -793,7 +848,7 @@ def plan_opencode_rules(home, rule="", agents_rule="", approval_rule="", workflo
         return [], [rerr]
     if resolved in reserved_paths:
         return [], [f"{target} resolves to an existing managed target; left alone"]
-    old = target.read_text() if target.exists() else ""
+    old = target.read_text(encoding="utf-8") if target.exists() else ""
     new = apply_rule_blocks(old, rule, agents_rule, approval_rule, workflow_rule, writing)
     if new != old:
         desc = f"write cross-review, AGENTS.md, approval-context, workflow and writing rules into {target} (overrides OpenCode's ~/.claude/CLAUDE.md fallback)"
@@ -810,10 +865,14 @@ def plan_opencode_rules(home, rule="", agents_rule="", approval_rule="", workflo
 
 
 def refresh_command():
+    if platform.WINDOWS:
+        return platform.python_command(ROOT / "bin/refresh")
     return shlex.quote(str(ROOT / "bin/refresh"))
 
 
 def plan_review_command():
+    if platform.WINDOWS:
+        return platform.python_command(ROOT / "bin/plan-review-hook")
     return shlex.quote(str(ROOT / "bin/plan-review-hook"))
 
 
@@ -861,7 +920,7 @@ def plan_claude_hook(home, local_plugin=False, account_plugin=False, plan_review
     for path, directory in paths.items():
         if not update_refresh and not plan_review and not path.exists():
             continue
-        old = path.read_text() if path.exists() else ""
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
         try:
             data = json.loads(old) if old.strip() else {}
         except ValueError:
@@ -909,11 +968,21 @@ def plan_claude_settings(path, old, data, local_plugin, exported_dirs, account_p
     if not isinstance(hooks, dict) or (update_refresh and not isinstance(groups, list)):
         return [], [f"{path} has an unexpected layout; Claude settings not changed"]
 
-    def without(group_list, command):  # drop exactly the hook this clone installs; anything else is the user's
+    def without(group_list, command, script):  # drop exactly the hook this clone installs; anything else is the user's
         kept = []
         for g in group_list:
             if isinstance(g, dict) and isinstance(g.get("hooks"), list):
-                rest = [h for h in g["hooks"] if not (isinstance(h, dict) and h.get("command") == command)]
+                def managed(hook):
+                    if not isinstance(hook, dict):
+                        return False
+                    actual = hook.get("command")
+                    if actual == command:
+                        return True
+                    if platform.WINDOWS:
+                        return platform.is_python_command(actual, script)
+                    return False
+
+                rest = [h for h in g["hooks"] if not managed(h)]
                 if rest:
                     kept.append({**g, "hooks": rest})
             else:
@@ -923,18 +992,20 @@ def plan_claude_settings(path, old, data, local_plugin, exported_dirs, account_p
     new = {**data, "hooks": dict(hooks)}
     changes = []
     if update_refresh:
-        kept = without(groups, refresh_command())
-        kept.append({"hooks": [{"type": "command", "command": refresh_command(), "timeout": 15}]})
+        refresh = refresh_command()
+        kept = without(groups, refresh, ROOT / "bin/refresh")
+        kept.append({"hooks": [{"type": "command", "command": refresh, "timeout": 15}]})
         new["hooks"]["SessionStart"] = kept
         if kept != groups:
             changes.append("session-start refresh hook")
     # Plan mode keeps the model read-only, so Claude leaves plan mode through this hook.
     refused = []
     if isinstance(pre_groups, list):
-        pre_kept = without(pre_groups, plan_review_command())
+        review = plan_review_command()
+        pre_kept = without(pre_groups, review, ROOT / "bin/plan-review-hook")
         if plan_review:
             pre_kept.append({"matcher": "ExitPlanMode",
-                             "hooks": [{"type": "command", "command": plan_review_command(), "timeout": 1800}]})
+                             "hooks": [{"type": "command", "command": review, "timeout": 1800}]})
         if pre_kept != pre_groups:
             if pre_kept:
                 new["hooks"]["PreToolUse"] = pre_kept
@@ -990,7 +1061,7 @@ def plan_codex_hook(home, raise_limit=False):
     if error or not is_regular_or_missing(path):
         return [], [error or f"{path} isn't a regular file; left alone"]
     try:
-        old = resolved.read_text() if resolved.exists() else ""
+        old = resolved.read_text(encoding="utf-8") if resolved.exists() else ""
     except (OSError, UnicodeError) as e:
         return [], [f"{path} couldn't be read ({e}); left alone"]
     if not raise_limit or not codex_limit_is_unset(old):
@@ -1005,8 +1076,9 @@ def plan_codex_hook(home, raise_limit=False):
 
 def plan_codex_config(path, on_disk, old):
     """Plan the hook on top of old, the config text with any limit line already added; on_disk is what the write replaces."""
+    refresh = refresh_command()
     block = ("[[hooks.SessionStart]]\nmatcher = \"\"\n[[hooks.SessionStart.hooks]]\ntype = \"command\"\n"
-             f"command = {json.dumps(refresh_command())}\ntimeout = 15")
+             f"command = {json.dumps(refresh)}\ntimeout = 15")
     managed = f"{TOML_START}\n{block}\n"
     if managed in old and TOML_END in old.split(managed, 1)[1]:
         return [], []  # already installed as is; rewriting would only move what Codex wrote after it
@@ -1014,7 +1086,24 @@ def plan_codex_config(path, on_disk, old):
     # Any command line, quoted any way (TOML " or ', shell quotes, spaces), that runs a claude-skills
     # refresh or this clone's refresh: refuse rather than end up with two refresh hooks.
     command_lines = [l for l in rest.splitlines() if re.match(r"\s*command\s*=", l)]
-    if any("claude-skills/bin/refresh" in l or str(ROOT / "bin/refresh") in l for l in command_lines):
+    def is_windows_refresh(line):
+        if not platform.WINDOWS:
+            return False
+        try:
+            import tomllib
+            saved = tomllib.loads(line).get("command")
+        except (ImportError, ValueError):
+            return False
+        return platform.is_python_command(saved, ROOT / "bin/refresh")
+
+    def mentions_refresh(line):
+        if is_windows_refresh(line):
+            return True
+        if platform.WINDOWS:
+            line = line.replace("\\\\", "\\").replace("\\", "/")
+        return "claude-skills/bin/refresh" in line or (ROOT / "bin/refresh").as_posix() in line
+
+    if any(mentions_refresh(line) for line in command_lines):
         return [], [f"{path}: a claude-skills refresh hook is still there after removing ours (edited by hand?); "
                     "fix the claude-skills hooks block by hand, then rerun"]
     new = (rest.rstrip("\n") + "\n\n" if rest.strip() else "") + f"{managed}{TOML_END}\n"
@@ -1034,7 +1123,10 @@ def toml_problem(text):
         import tomllib
     except ModuleNotFoundError:
         for exe in ("python3.14", "python3.13", "python3.12", "python3.11"):
-            path = shutil.which(exe)
+            try:
+                path = platform.executable_words([exe])[0] if platform.WINDOWS else shutil.which(exe)
+            except OSError:
+                continue
             if path:
                 r = subprocess.run([path, "-I", "-c", "import sys, tomllib; tomllib.loads(sys.stdin.read())"],
                                    input=text, capture_output=True, text=True)
@@ -1189,7 +1281,7 @@ def timer_environment_problems(home):
     exported = os.environ.get("CLAUDE_CODE_PLUGIN_DIRS")
     if exported:
         try:
-            env = json.loads((home / ".claude/settings.json").read_text()).get("env", {})
+            env = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8")).get("env", {})
         except (OSError, ValueError, AttributeError):
             env = {}
         if not isinstance(env, dict) or env.get("CLAUDE_CODE_PLUGIN_DIRS") != exported:
@@ -1202,8 +1294,8 @@ def locked_timer(home, action):
     def locked():
         lock = home / ".local/state/claude-skills/timer.lock"
         lock.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock, "w") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        with open(lock, "w", encoding="utf-8") as f:
+            platform.lock(f)
             action()
     return locked
 
@@ -1249,7 +1341,7 @@ def record_install(home, commit, changed, quiet=False):
         return  # the clone moved while this ran, so what was written isn't all from one commit
     path = home / ".local/state/claude-skills/installed.json"
     try:
-        old = json.loads(path.read_text())
+        old = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         old = None
     recorded = isinstance(old, dict) and old.get("schemaVersion") == 1 and old.get("commit") == commit
@@ -1283,7 +1375,33 @@ def run_changes(changes, refused, apply, say, unchanged="already installed", not
 
 
 def skill_body(path):
-    return re.sub(r"\A---\n.*?\n---\n", "", path.read_text(), flags=re.S)
+    return re.sub(r"\A---\n.*?\n---\n", "", path.read_text(encoding="utf-8"), flags=re.S)
+
+
+def plan_windows_path(home):
+    directory = home / ".local/bin"
+    launcher = directory / "xreview.exe"
+    legacy = directory / "xreview.cmd"
+    changes, refused = [], []
+    try:
+        previous = platform.launcher_contents(launcher)
+        if previous is not None and not platform.is_xreview_launcher(previous):
+            return [], [f"{launcher} isn't a claude-skills launcher; left alone"]
+        legacy_contents = platform.launcher_contents(legacy)
+        if legacy_contents is not None and legacy_contents.splitlines()[:1] != [platform.LEGACY_LAUNCHER_MARKER]:
+            return [], [f"{legacy} isn't a claude-skills launcher; left alone"]
+        wanted = platform.xreview_launcher(ROOT / "bin/xreview")
+    except (OSError, ValueError) as error:
+        return [], [f"could not prepare the xreview launcher: {error}"]
+    if previous != wanted or legacy_contents is not None:
+        changes.append((f"write xreview launcher {launcher}", lambda: platform.write_xreview_launcher(
+            launcher, previous, wanted, legacy, legacy_contents)))
+    try:
+        if platform.path_needs_update(directory):
+            changes.append((f"put {directory} on the Windows user PATH", lambda: platform.update_user_path(directory)))
+    except (OSError, ValueError) as error:
+        refused.append(f"could not read the Windows user PATH: {error}")
+    return changes, refused
 
 
 def main(argv):
@@ -1300,6 +1418,9 @@ def main(argv):
     uninstall_opt, enable_opt = args.uninstall_optional, args.enable_optional
     local_plugin, account_plugin = args.local_claude_plugin, args.account_claude_plugin
     timer_on, timer_off = args.timer, args.no_timer
+    if platform.WINDOWS and (timer_on or timer_off):
+        print("refusing: the refresh timer is not supported on Windows")
+        return 1
     if timer_on and timer_off:
         print("refusing: --timer cannot be combined with --no-timer")
         return 1
@@ -1335,10 +1456,10 @@ def main(argv):
         print(f"refusing: {e}")
         return 1
     commit = git("rev-parse", "HEAD")  # before any input is read: see record_install
-    rule = (ROOT / "global/cross-review-rule.md").read_text()
-    agents_rule = (ROOT / "global/agents-md-rule.md").read_text()
-    approval_rule = (ROOT / "global/approval-context-rule.md").read_text()
-    workflow_rules = [(ROOT / "global" / name).read_text().strip() for name in (
+    rule = (ROOT / "global/cross-review-rule.md").read_text(encoding="utf-8")
+    agents_rule = (ROOT / "global/agents-md-rule.md").read_text(encoding="utf-8")
+    approval_rule = (ROOT / "global/approval-context-rule.md").read_text(encoding="utf-8")
+    workflow_rules = [(ROOT / "global" / name).read_text(encoding="utf-8").strip() for name in (
         "workflow-rule.md", "handoff-decisions-rule.md", "release-milestone-rule.md",
         "agent-output-rule.md", "t3-access-rule.md",
     )]
@@ -1357,16 +1478,19 @@ def main(argv):
             changes += c
             refused += r
     else:
-        link, src = home / ".local/bin/xreview", ROOT / "bin/xreview"
-        changes, refused = [], []
-        previous = os.readlink(link) if link.is_symlink() else None
-        resolved_link, _ = safe_resolve(link)
-        if resolved_link != src or previous is None:
-            known = {str(src), str(home / "claude-skills/bin/xreview"), "/workspace/claude-skills/bin/xreview"}
-            if (previous is not None or link.exists()) and previous not in known:
-                print(f"refusing: {link} already exists and isn't a claude-skills xreview; move it away and rerun")
-                return 1
-            changes.append((f"link {link} -> {src}", lambda: update_symlink(link, src, previous)))
+        if platform.WINDOWS:
+            changes, refused = plan_windows_path(home)
+        else:
+            link, src = home / ".local/bin/xreview", ROOT / "bin/xreview"
+            changes, refused = [], []
+            previous = os.readlink(link) if link.is_symlink() else None
+            resolved_link, _ = safe_resolve(link)
+            if resolved_link != src or previous is None:
+                known = {str(src), str(home / "claude-skills/bin/xreview"), "/workspace/claude-skills/bin/xreview"}
+                if (previous is not None or link.exists()) and previous not in known:
+                    print(f"refusing: {link} already exists and isn't a claude-skills xreview; move it away and rerun")
+                    return 1
+                changes.append((f"link {link} -> {src}", lambda: update_symlink(link, src, previous)))
         codex_target, _ = safe_resolve(codex_raw)
         raise_limit = False
         seen = set()
@@ -1378,7 +1502,7 @@ def main(argv):
             if t in seen:
                 continue
             seen.add(t)
-            old = t.read_text() if t.exists() else ""
+            old = t.read_text(encoding="utf-8") if t.exists() else ""
             new = apply_rule_blocks(old, rule, agents_rule, approval_rule, workflow_rule, writing)
             if new != old:
                 changes.append((f"write cross-review, AGENTS.md, approval-context, workflow and writing rules into {t}", write_change(t, old, new)))
@@ -1395,7 +1519,7 @@ def main(argv):
             elif byte_count > limit:
                 refused.append(f"{t} is {byte_count} bytes, over Codex's project_doc_max_bytes ({limit}), so Codex"
                                f" cuts off the end of the writing rules; set project_doc_max_bytes = {max(65536, byte_count)} in config.toml")
-        if str(home / ".local/bin") not in os.environ.get("PATH", "").split(":"):
+        if not platform.WINDOWS and str(home / ".local/bin") not in os.environ.get("PATH", "").split(os.pathsep):
             uses_zsh = os.environ.get("SHELL", "").endswith("zsh") or sys.platform == "darwin"
             for path in SHELL_FILES:
                 f, error = safe_resolve(path)
@@ -1407,7 +1531,7 @@ def main(argv):
                 if f in seen:
                     continue
                 seen.add(f)
-                old = f.read_text() if f.exists() else ""
+                old = f.read_text(encoding="utf-8") if f.exists() else ""
                 new = with_block(old, PATH_LINE, SH_START, SH_END)
                 if new != old:
                     changes.append((f"put ~/.local/bin on PATH in {f}", write_change(f, old, new)))
@@ -1430,4 +1554,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    platform.configure_stdio()
     sys.exit(main(sys.argv[1:]))
