@@ -1193,7 +1193,8 @@ def test_terminal_output_survives_a_lingering_reviewer(env_all, reviewer):
     r = xr("plan", str(plan(env_all)), "--reviewer", reviewer, "--author-family", "codex" if reviewer != "claude" else "gemini",
            "--timeout", "12", cwd=env_all, extra_env={"FAKE_LINGER": "30"})
     assert r.returncode == 0, r.stderr + r.stdout
-    assert time.monotonic() - start < 8
+    # Windows VMs and hosted runners start processes slowly; 11 s still stops well before the 12 s timeout.
+    assert time.monotonic() - start < (11 if sys.platform == "win32" else 8)
     assert f"**Reviewer:** {reviewer} /" in r.stdout
     assert "stopped process after terminal response" in progress_log(r.stderr).read_text(encoding="utf-8")
 
